@@ -7,7 +7,6 @@ import json
 import os
 import socket
 import time
-
 import requests
 from flask import Blueprint, jsonify, request
 
@@ -40,37 +39,44 @@ def api_actions_status():
     j_http = dcfg["jarvis"].get("http_port", 8080)
     j_adb = dcfg["jarvis"].get("adb_port", 5555)
     printer_ip = dcfg["printer"]["ip"]
-    lg_ip = dcfg["lg"]["ips"][0]
+    lg_ip = (dcfg["lg"]["ips"] or [""])[0]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        f_pc = ex.submit(app_mod.ping_once_ms, pc_ip, 1000)
-        f_j0 = ex.submit(app_mod.tcp_check, j_ips[0], j_http, 1.0)
+        f_pc = ex.submit(app_mod.ping_once_ms, pc_ip, 1000) if pc_ip else None
+        f_j0 = ex.submit(app_mod.tcp_check, j_ips[0], j_http, 1.0) if len(j_ips) > 0 else None
         f_j1 = ex.submit(app_mod.tcp_check, j_ips[1], j_http, 1.0) if len(j_ips) > 1 else None
-        f_j0_adb = ex.submit(app_mod.tcp_check, j_ips[0], j_adb, 1.0)
+        f_j0_adb = ex.submit(app_mod.tcp_check, j_ips[0], j_adb, 1.0) if len(j_ips) > 0 else None
         f_j1_adb = ex.submit(app_mod.tcp_check, j_ips[1], j_adb, 1.0) if len(j_ips) > 1 else None
-        f_p9100 = ex.submit(app_mod.tcp_check, printer_ip, 9100, 1.0)
-        f_p80 = ex.submit(app_mod.tcp_check, printer_ip, 80, 1.0)
+        f_p9100 = ex.submit(app_mod.tcp_check, printer_ip, 9100, 1.0) if printer_ip else None
+        f_p80 = ex.submit(app_mod.tcp_check, printer_ip, 80, 1.0) if printer_ip else None
         f_pq = ex.submit(_get_print_queue_count)
-        f_lg = ex.submit(app_mod.ping_once_ms, lg_ip, 1000)
+        f_lg = ex.submit(app_mod.ping_once_ms, lg_ip, 1000) if lg_ip else None
 
-        j0_ok = f_j0.result() or f_j0_adb.result()
+        j0_ok = (f_j0.result() if f_j0 else False) or (f_j0_adb.result() if f_j0_adb else False)
         j1_ok = (f_j1.result() if f_j1 else False) or (f_j1_adb.result() if f_j1_adb else False)
-        jarvis_ip = j_ips[0] if j0_ok else (j_ips[1] if j1_ok and len(j_ips) > 1 else None)
+        jarvis_ip = j_ips[0] if (j0_ok and len(j_ips) > 0) else (j_ips[1] if j1_ok and len(j_ips) > 1 else None)
+        pc_ms = f_pc.result() if f_pc else None
+        lg_ms = f_lg.result() if f_lg else None
+        p9100 = f_p9100.result() if f_p9100 else False
+        p80 = f_p80.result() if f_p80 else False
         return jsonify({
-            "pc": {"online": f_pc.result() is not None, "ping_ms": f_pc.result(), "mac": pc_mac, "ip": pc_ip},
+            "pc": {"online": pc_ms is not None, "ping_ms": pc_ms, "mac": pc_mac, "ip": pc_ip},
             "jarvis": {
                 "online": jarvis_ip is not None,
                 "ip": jarvis_ip,
-                "adb_ready": f_j0_adb.result() or (f_j1_adb.result() if f_j1_adb else False),
+                "adb_ready": (f_j0_adb.result() if f_j0_adb else False) or (f_j1_adb.result() if f_j1_adb else False),
                 "adb_installed": app_mod.os.path.exists(app_mod.ADB_EXE),
             },
             "printer": {
-                "online": f_p9100.result() or f_p80.result(),
-                "port_9100": f_p9100.result(),
-                "ews_80": f_p80.result(),
+                "online": p9100 or p80,
+                "port_9100": p9100,
+                "ews_80": p80,
                 "queue_count": f_pq.result(),
+                "ip": printer_ip,
+                "domain": dcfg["printer"].get("domain", "printer.lan"),
+                "url": f"http://{printer_ip}/" if printer_ip else "",
             },
-            "lgtv": {"online": f_lg.result() is not None, "ping_ms": f_lg.result(), "ip": lg_ip},
+            "lgtv": {"online": lg_ms is not None, "ping_ms": lg_ms, "ip": lg_ip},
         })
 
 
@@ -151,21 +157,59 @@ def api_speedtest_run():
     try:
         ping_ms = app_mod.ping_once_ms("1.1.1.1", 1500)
 
+        cf_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Referer": "https://speed.cloudflare.com/",
+            "Origin": "https://speed.cloudflare.com",
+        }
+        dl_urls = [
+            ("https://speedtest.selectel.ru/10MB", {}),
+            ("https://speed.cloudflare.com/__down?bytes=10000000", cf_headers),
+            ("https://speed.cloudflare.com/__down?bytes=5000000", cf_headers),
+        ]
         dl_bytes = 0
-        t0 = time.perf_counter()
-        with requests.get("https://speed.cloudflare.com/__down?bytes=25000000", stream=True, timeout=25) as r:
-            r.raise_for_status()
-            for chunk in r.iter_content(chunk_size=131072):
-                dl_bytes += len(chunk)
-        dl_sec = max(0.05, time.perf_counter() - t0)
+        dl_sec = 0.05
+        last_dl_err = None
+        for dl_url, dl_hdrs in dl_urls:
+            try:
+                dl_bytes = 0
+                t0 = time.perf_counter()
+                with requests.get(dl_url, headers=dl_hdrs, stream=True, timeout=25) as r:
+                    r.raise_for_status()
+                    for chunk in r.iter_content(chunk_size=131072):
+                        dl_bytes += len(chunk)
+                dl_sec = max(0.05, time.perf_counter() - t0)
+                if dl_bytes > 0:
+                    last_dl_err = None
+                    break
+            except requests.RequestException as exc:
+                last_dl_err = exc
+        if last_dl_err is not None:
+            raise last_dl_err
         dl_mbps = round((dl_bytes * 8) / dl_sec / 1_000_000, 2)
 
-        payload = os.urandom(5 * 1024 * 1024)
-        t1 = time.perf_counter()
-        ur = requests.post("https://speed.cloudflare.com/__up", data=payload, timeout=25)
-        ur.raise_for_status()
-        ul_sec = max(0.05, time.perf_counter() - t1)
-        ul_mbps = round((len(payload) * 8) / ul_sec / 1_000_000, 2)
+        ul_targets = [
+            ("https://speed.cloudflare.com/__up", 2 * 1024 * 1024, cf_headers),
+            ("https://postman-echo.com/post", 1 * 1024 * 1024, {"User-Agent": cf_headers["User-Agent"]}),
+        ]
+        ul_len = 0
+        ul_sec = 0.05
+        last_ul_err = None
+        for ul_url, ul_size, ul_hdrs in ul_targets:
+            try:
+                payload = os.urandom(ul_size)
+                t1 = time.perf_counter()
+                ur = requests.post(ul_url, data=payload, headers=ul_hdrs, timeout=25)
+                ur.raise_for_status()
+                ul_sec = max(0.05, time.perf_counter() - t1)
+                ul_len = len(payload)
+                last_ul_err = None
+                break
+            except requests.RequestException as exc:
+                last_ul_err = exc
+        if last_ul_err is not None:
+            raise last_ul_err
+        ul_mbps = round((ul_len * 8) / ul_sec / 1_000_000, 2)
 
         entry = {
             "timestamp": datetime.datetime.now().strftime("%d.%m %H:%M"),

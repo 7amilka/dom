@@ -391,13 +391,41 @@ def _parse_assoclist(out: str, band: str):
     return res
 
 
+def _parse_bridge_fdb(ports_lines, macs_lines):
+    """Parse OpenWrt br-lan port_no mapping and brctl showmacs FDB into {mac: iface_name}."""
+    port_map = {}
+    for line in ports_lines:
+        if ":" not in line:
+            continue
+        iface, raw_no = line.split(":", 1)
+        iface = iface.strip()
+        raw_no = raw_no.strip()
+        if not iface or not raw_no:
+            continue
+        try:
+            port_map[int(raw_no, 0)] = iface
+        except ValueError:
+            continue
+    mac_iface = {}
+    for line in macs_lines:
+        cols = line.split()
+        if len(cols) >= 3 and cols[0].isdigit() and cols[2].lower() == "no":
+            pno = int(cols[0])
+            mac = cols[1].lower()
+            if pno in port_map:
+                mac_iface[mac] = port_map[pno]
+    return port_map, mac_iface
+
+
 def _fetch_devices_raw():
     cmd = (
         "echo '===LEASES==='; cat /tmp/dhcp.leases 2>/dev/null; "
         "echo '===NEIGH==='; ip -4 neigh show dev br-lan 2>/dev/null; "
         "echo '===DHCP==='; uci show dhcp 2>/dev/null; "
         "echo '===W24==='; iwinfo phy0-ap0 assoclist 2>/dev/null; "
-        "echo '===W5==='; iwinfo phy1-ap0 assoclist 2>/dev/null"
+        "echo '===W5==='; iwinfo phy1-ap0 assoclist 2>/dev/null; "
+        "echo '===BRPORTS==='; for p in /sys/class/net/br-lan/brif/*; do echo \"$(basename $p):$(cat $p/port_no 2>/dev/null)\"; done; "
+        "echo '===BRMACS==='; brctl showmacs br-lan 2>/dev/null"
     )
     out, _, _ = router.exec_cmd(cmd, timeout=10)
     parts = {}
@@ -415,6 +443,7 @@ def _fetch_devices_raw():
     wifi = {}
     wifi.update(_parse_assoclist("\n".join(parts.get("W24", [])), "2.4 ГГц"))
     wifi.update(_parse_assoclist("\n".join(parts.get("W5", [])), "5 ГГц"))
+    br_ports, br_mac_iface = _parse_bridge_fdb(parts.get("BRPORTS", []), parts.get("BRMACS", []))
 
     leases_by_mac = {}
     for line in parts.get("LEASES", []):
@@ -448,17 +477,30 @@ def _fetch_devices_raw():
         lan_domain = f"{st['name']}.lan" if (st and st.get("name")) else (f"{ls['hostname']}.lan" if (ls and ls.get("hostname")) else "")
 
         nb_state = nb["state"] if nb else ""
-        online = bool(wf) or nb_state in ("REACHABLE", "DELAY", "PROBE", "STALE", "PERMANENT")
         if wf:
+            online = True
             band = wf["band"]
             signal = wf["signal"]
             snr = wf["snr"]
-        elif online:
-            band = "LAN / Кабель"
+        elif br_ports:
+            iface = br_mac_iface.get(mac, "")
+            if iface == "phy0-ap0":
+                online = True
+                band = "2.4 ГГц"
+            elif iface == "phy1-ap0":
+                online = True
+                band = "5 ГГц"
+            elif iface:
+                online = True
+                band = "LAN / Кабель"
+            else:
+                online = False
+                band = "Офлайн"
             signal = None
             snr = None
         else:
-            band = "Офлайн"
+            online = nb_state in ("REACHABLE", "DELAY", "PROBE", "PERMANENT")
+            band = "LAN / Кабель" if online else "Офлайн"
             signal = None
             snr = None
 
@@ -494,7 +536,7 @@ def _invalidate_devices_cache():
 def _fetch_devices_with_meta():
     def _load():
         devices = _fetch_devices_raw()
-        monitor.sync_devices_history(devices)
+        monitor.record_device_observation(devices)
         return devices
 
     return snapshots.get("devices", _load)
@@ -641,21 +683,47 @@ def _collect_router_stats_sample():
         return sample
 
 
-def _start_stats_collector():
-    global _stats_thread_started
-    if _stats_thread_started:
-        return
-    _stats_thread_started = True
+_stats_lifecycle_lock = threading.Lock()
+_stats_stop_event = threading.Event()
+_stats_thread = None
 
-    def _loop():
-        while True:
-            try:
-                _collect_router_stats_sample()
-            except Exception as e:
-                logger.warning("Stats collector poll failed: %s", type(e).__name__)
-            time.sleep(5)
 
-    threading.Thread(target=_loop, name="RouterStatsCollector", daemon=True).start()
+def _start_stats_collector(interval: float = 5.0):
+    global _stats_thread_started, _stats_stop_event, _stats_thread
+    with _stats_lifecycle_lock:
+        if _stats_thread_started and _stats_thread is not None and _stats_thread.is_alive():
+            return
+        _stats_thread_started = True
+        stop_evt = threading.Event()
+        _stats_stop_event = stop_evt
+
+        def _loop():
+            while not stop_evt.is_set():
+                try:
+                    _collect_router_stats_sample()
+                except Exception as e:
+                    logger.warning("Stats collector poll failed: %s", type(e).__name__)
+                if stop_evt.wait(interval):
+                    break
+
+        t = threading.Thread(target=_loop, name="RouterStatsCollector", daemon=True)
+        t.start()
+        _stats_thread = t
+
+
+def stop_stats_collector(timeout: float = 5.0) -> bool:
+    global _stats_thread_started, _stats_thread
+    with _stats_lifecycle_lock:
+        _stats_stop_event.set()
+        t = _stats_thread
+    if t is not None and t.is_alive():
+        t.join(timeout=timeout)
+    stopped = (t is None or not t.is_alive())
+    with _stats_lifecycle_lock:
+        if stopped:
+            _stats_thread = None
+            _stats_thread_started = False
+    return stopped
 
 
 
@@ -681,6 +749,11 @@ def _is_podkop_running():
 
 def start_background_services():
     monitor.init_db()
+    try:
+        from services import scenarios as scenarios_svc
+        scenarios_svc.recover_interrupted_runs()
+    except Exception:
+        logger.warning("Failed to recover interrupted scenario runs", exc_info=True)
     monitor.start_monitor(_fetch_devices_raw, _is_podkop_running)
     _start_stats_collector()
 

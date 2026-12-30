@@ -83,14 +83,19 @@ def api_topology():
         {"id": "e_router_lan", "from": "router", "to": "band_lan"},
     ]
 
+    has_offline_unknown_band = False
     for d in devices:
         nid = "dev_" + d["mac"].replace(":", "")
-        if d["band"] == "5 ГГц":
+        eff_band = d["band"] if d["band"] in ("5 ГГц", "2.4 ГГц", "LAN / Кабель") else (d.get("last_band") or "")
+        if eff_band == "5 ГГц":
             parent = "band_5g"
-        elif d["band"] == "2.4 ГГц":
+        elif eff_band == "2.4 ГГц":
             parent = "band_24g"
-        else:
+        elif eff_band == "LAN / Кабель":
             parent = "band_lan"
+        else:
+            parent = "band_offline"
+            has_offline_unknown_band = True
 
         grp = "unknown" if d["unknown"] else ("online" if d["online"] else "offline")
         sig = f" ({d['signal']} dBm)" if d.get("signal") is not None else ""
@@ -123,6 +128,10 @@ def api_topology():
             node["y"] = d["pos_y"]
         nodes.append(node)
         edges.append({"id": f"e_{parent}_{nid}", "from": parent, "to": nid, "dashes": not d["online"]})
+
+    if has_offline_unknown_band:
+        nodes.insert(5, {"id": "band_offline", "label": "Офлайн / Нет связи", "group": "band", "level": 2, "title": "Устройства не в сети (канал не определён)"})
+        edges.insert(4, {"id": "e_router_offline", "from": "router", "to": "band_offline", "dashes": True})
 
     return jsonify({"nodes": nodes, "edges": edges})
 

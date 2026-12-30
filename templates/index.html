@@ -9,10 +9,13 @@
   <meta name="theme-color" content="#070b14">
   <meta name="csrf-token" content="{{ csrf_token }}">
   <title>Мой Дом · AX3000T</title>
-  <link rel="stylesheet" href="/static/style.css?v=4">
+  <link rel="stylesheet" href="/static/style.css?v=5">
   <script src="/static/chart.umd.min.js" defer></script>
   <script src="/static/vis-network.min.js" defer></script>
-  <script src="/static/app.js?v=7" defer></script>
+  <script src="/static/app.js?v=10" defer></script>
+  <script src="/static/js/home-health.js?v=1" defer></script>
+  <script src="/static/js/network-quality.js?v=1" defer></script>
+  <script src="/static/js/scenarios.js?v=1" defer></script>
 </head>
 <body>
 <div class="app-shell">
@@ -33,6 +36,7 @@
     <button class="nav-btn" data-tab="adblock">🚫 Adblock и DNS</button>
     <button class="nav-btn" data-tab="controls">🎛️ Техника</button>
     <button class="nav-btn" data-tab="tv">📺 Пульт ТВ</button>
+    <button class="nav-btn" data-tab="quality">📈 Качество сети</button>
     <button class="nav-btn" data-tab="network">⚡ Пинг и Speedtest</button>
     <button class="nav-btn" data-tab="backups">💾 Бэкапы</button>
     <button class="nav-btn" data-tab="telegram">🔔 Telegram</button>
@@ -62,6 +66,17 @@
     <main class="content">
       <!-- 1. OVERVIEW -->
       <section id="tab-overview" class="tab-section active">
+        <div class="card pulse-card pulse-unknown" id="home-pulse-card">
+          <div class="card-header">
+            <div>
+              <div class="card-title" id="pulse-headline">⚪ Загрузка состояния дома…</div>
+              <div class="card-sub" id="pulse-updated">—</div>
+            </div>
+            <div class="card-sub" id="pulse-q24"></div>
+          </div>
+          <div class="pulse-grid" id="pulse-components"></div>
+          <div class="pulse-issues" id="pulse-issues" style="display:none"></div>
+        </div>
         <div class="grid grid-4">
           <div class="card">
             <div class="kpi-label">Процессор роутера (CPU)</div>
@@ -122,13 +137,32 @@
         <div class="card mt-16">
           <div class="card-header">
             <div>
-              <div class="card-title">Быстрые сценарии</div>
+              <div class="card-title">Домашние сценарии</div>
               <div class="card-sub" id="scenarios-status">Локальные сценарии с белым списком действий</div>
             </div>
-            <button class="btn btn-ghost btn-sm" data-action="call" data-fn="loadScenarios">↻ Обновить</button>
+            <div class="row" style="gap:6px">
+              <button type="button" class="btn btn-primary btn-sm" data-sc-action="new">+ Новый сценарий</button>
+              <button class="btn btn-ghost btn-sm" data-action="call" data-fn="loadScenarios">↻ Обновить</button>
+            </div>
           </div>
-          <div class="chip-list" id="scenarios-list">
-            <span class="card-sub">Загрузка сценариев...</span>
+          <div id="scenario-run-monitor" style="display:none;margin-bottom:12px"></div>
+          <div id="scenarios-editor-panel" style="display:none;margin-bottom:14px" class="card">
+            <div class="row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap">
+              <input id="sc-edit-icon" style="width:52px" placeholder="⚡">
+              <input id="sc-edit-name" style="flex:1;min-width:160px" placeholder="Название сценария">
+              <input id="sc-edit-desc" style="flex:2;min-width:180px" placeholder="Описание (необязательно)">
+            </div>
+            <div id="sc-edit-steps"></div>
+            <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
+              <button type="button" class="btn btn-ghost btn-sm" data-sc-action="add-step">+ Добавить шаг</button>
+              <button type="button" class="btn btn-primary btn-sm" data-sc-action="save">💾 Сохранить</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-sc-action="close-editor">Отмена</button>
+            </div>
+          </div>
+          <div id="scenarios-list"><span class="card-sub">Загрузка сценариев...</span></div>
+          <div class="mt-16">
+            <div class="kpi-label">История запусков</div>
+            <div id="scenario-runs-list"><span class="card-sub">—</span></div>
           </div>
         </div>
       </section>
@@ -350,7 +384,7 @@
             </div>
             <div class="card-sub" id="ctrl-printer-meta">—</div>
             <div class="row" style="margin-top:12px">
-              <a class="btn btn-ghost btn-sm" href="http://printer.lan/" target="_blank">Открыть веб-панель Pantum</a>
+              <a class="btn btn-ghost btn-sm" id="ctrl-printer-link" href="#" target="_blank" rel="noopener noreferrer">Открыть веб-панель Pantum</a>
             </div>
           </div>
 
@@ -364,6 +398,44 @@
             </div>
             <div class="card-sub" id="ctrl-lgtv-meta">—</div>
           </div>
+        </div>
+      </section>
+
+      <!-- 5b. NETWORK QUALITY REPORT -->
+      <section id="tab-quality" class="tab-section">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Качество интернета и история наблюдений</div>
+              <div class="card-sub">Успешные проверки, обрывы WAN и паузы наблюдения (сон ноутбука отмечен серым)</div>
+            </div>
+            <div class="row" style="gap:6px">
+              <button type="button" class="btn btn-primary btn-sm" data-q-range="24h">24ч</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-q-range="7d">7д</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-q-range="30d">30д</button>
+            </div>
+          </div>
+          <div class="grid grid-4" style="margin-bottom:14px">
+            <div class="card"><div class="kpi-label">Успешные проверки</div><div class="kpi-value" id="q-avail">—</div><div class="kpi-meta" id="q-avail-sub">—</div></div>
+            <div class="card"><div class="kpi-label">Подтверждённых обрывов</div><div class="kpi-value" id="q-outages">0</div><div class="kpi-meta" id="q-outages-sub">—</div></div>
+            <div class="card"><div class="kpi-label">Нет наблюдений (сон)</div><div class="kpi-value" id="q-gap">0 мин</div><div class="kpi-meta">Отделено от обрывов</div></div>
+            <div class="card"><div class="kpi-label">Средний ping WAN</div><div class="kpi-value" id="q-ping">—</div><div class="kpi-meta" id="q-ping-sub">—</div></div>
+          </div>
+          <div id="quality-empty-state" class="card-sub" style="display:none;padding:12px 0">Недостаточно данных за выбранный период — статистика накапливается автоматически фоновым монитором.</div>
+          <div id="quality-content">
+            <div class="grid grid-2">
+              <div class="card"><div class="kpi-label">Доступность по часам (%)</div><div class="chart-box"><canvas id="chart-q-avail"></canvas></div></div>
+              <div class="card"><div class="kpi-label">Средний ping по часам (мс)</div><div class="chart-box"><canvas id="chart-q-ping"></canvas></div></div>
+            </div>
+          </div>
+        </div>
+        <div class="card mt-16">
+          <div class="card-header"><div class="card-title">Тепловая карта 7 × 24 часа</div><div class="card-sub">🟢 норма · 🟡 сбои · 🔴 обрыв · ⬛ нет наблюдений</div></div>
+          <div id="quality-heatmap"></div>
+        </div>
+        <div class="card mt-16">
+          <div class="card-header"><div class="card-title">Последние инциденты сети</div></div>
+          <div id="quality-incidents"></div>
         </div>
       </section>
 
@@ -410,12 +482,13 @@
                   <th>Файл архива</th>
                   <th>Дата создания</th>
                   <th>Размер</th>
-                  <th>Скачать</th>
+                  <th>Действия</th>
                 </tr>
               </thead>
               <tbody id="backups-tbody"></tbody>
             </table>
           </div>
+          <div id="backup-passport-box" class="card-sub mt-16" style="display:none"></div>
         </div>
       </section>
 

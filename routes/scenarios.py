@@ -39,6 +39,8 @@ def api_scenarios_run(scenario_id: int):
     try:
         run = scenarios.run_scenario(scenario_id, async_run=async_run)
         return jsonify({"ok": run["status"] in ("ok", "running"), "run": run})
+    except scenarios.ScenarioBusyError as e:
+        return jsonify({"ok": False, "error": str(e)}), 409
     except KeyError as e:
         return jsonify({"ok": False, "error": str(e)}), 404
     except ValueError as e:
@@ -52,6 +54,14 @@ def api_scenarios_runs():
     except ValueError:
         limit = 30
     return jsonify({"runs": scenarios.list_runs(limit=limit)})
+
+
+@bp.route("/api/scenarios/runs/<run_id>")
+def api_scenarios_run_detail(run_id: str):
+    run = scenarios.get_run(run_id)
+    if run is None:
+        return jsonify({"ok": False, "error": "Запуск сценария не найден"}), 404
+    return jsonify({"ok": True, "run": run})
 
 
 @bp.route("/api/scenarios/runs/<run_id>/cancel", methods=["POST"])

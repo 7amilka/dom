@@ -10,6 +10,7 @@ const TAB_TITLES = {
   podkop: "Центр управления Podkop (VPN)",
   adblock: "adblock-fast и Intercept-DNS",
   controls: "Управление техникой",
+  quality: "Качество интернета",
   network: "Пинг-монитор и Speedtest",
   backups: "Центр бэкапов роутера",
   topology: "Интерактивная карта сети",
@@ -88,7 +89,7 @@ const pollManager = {
         if (e && e.name === "AbortError") return;
         this._backoffMs = Math.min(this._maxMs, this._backoffMs * 2);
       } finally {
-        this._inflight.delete(key);
+        if (this._inflight.get(key) === p) this._inflight.delete(key);
         if (this._controllers.get(key) === ctrl) this._controllers.delete(key);
       }
     })();
@@ -121,6 +122,7 @@ const pollManager = {
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         clearTimeout(this._timer);
+        this.abortAll();
       } else {
         this._backoffMs = this._baseMs;
         refreshCurrentTab();
@@ -141,15 +143,16 @@ function switchTab(tab) {
 }
 
 function refreshCurrentTab() {
-  if (activeTab === "overview") { loadRouterStats(); loadServices(); loadDevicesCountOnly(); loadScenarios(); }
+  if (activeTab === "overview") { if (window.HomePulse) pollManager.run("home_summary", sig => window.HomePulse.load(sig)); pollManager.run("router_stats", sig => loadRouterStats(sig)); loadServices(); loadDevicesCountOnly(); loadScenarios(); }
+  else if (activeTab === "quality") { if (window.NetworkQuality) window.NetworkQuality.load(); }
   else if (activeTab === "devices") { loadDevices(); loadStaticDhcp(); loadDeviceHistory(); }
-  else if (activeTab === "topology") { loadTopology(); }
+  else if (activeTab === "topology") { pollManager.run("topology", sig => loadTopology(sig)); }
   else if (activeTab === "tv") { loadTvStatus(); }
   else if (activeTab === "telegram") { loadTelegram(); }
   else if (activeTab === "podkop") { loadPodkop(); }
   else if (activeTab === "adblock") { loadAdblock(); }
   else if (activeTab === "controls") { loadControls(); }
-  else if (activeTab === "network") { pollPing(); loadSpeedtestHistory(); }
+  else if (activeTab === "network") { pollManager.run("ping", sig => pollPing(sig)); loadSpeedtestHistory(); }
   else if (activeTab === "backups") { loadBackups(); }
   else if (activeTab === "diag") { loadLogs("all"); }
 }
@@ -275,7 +278,9 @@ async function loadRouterStats(signal = undefined) {
     }
     if (sysChart) sysChart.update();
     if (wanChart) wanChart.update();
-  } catch (e) {}
+  } catch (e) {
+    if (signal) throw e;
+  }
 }
 
 // ---- SERVICES ----
@@ -510,6 +515,10 @@ async function loadControls() {
     document.getElementById("ctrl-jarvis-sub").textContent = d.jarvis.online ? `IP: ${d.jarvis.ip} · ADB: ${d.jarvis.adb_ready ? "готов" : "закрыт"}` : "Колонка не отвечает";
     setB("ctrl-printer-badge", d.printer.online, "Готов", "Выключен");
     document.getElementById("ctrl-printer-meta").textContent = `Порт 9100: ${d.printer.port_9100 ? "да" : "нет"} · Веб-панель: ${d.printer.ews_80 ? "да" : "нет"} · В очереди Windows: ${d.printer.queue_count}`;
+    const pLink = document.getElementById("ctrl-printer-link");
+    if (pLink && d.printer.url) pLink.href = d.printer.url;
+    const pSub = document.getElementById("ctrl-printer-sub");
+    if (pSub && d.printer.ip) pSub.textContent = `${d.printer.domain || "printer.lan"} · ${d.printer.ip}`;
     setB("ctrl-lgtv-badge", d.lgtv.online, `Включён (${d.lgtv.ping_ms} мс)`, "Выключен");
     const pcSub = document.getElementById("ctrl-pc-sub"); if (pcSub && d.pc) pcSub.textContent = (d.pc.ip || "—") + " · " + (d.pc.mac || "—");
     document.getElementById("ctrl-lgtv-meta").textContent = d.lgtv.online ? ("Отвечает на ping (" + (d.lgtv.ip || "lg.lan") + ")") : "Не отвечает на ping";
@@ -531,9 +540,9 @@ async function rebootJarvis() {
 }
 
 // ---- PING & SPEEDTEST ----
-async function pollPing() {
+async function pollPing(signal = undefined) {
   try {
-    const d = await api("/api/net/ping");
+    const d = await api("/api/net/ping", signal ? { signal } : {});
     const r = d.results;
     document.getElementById("ping-now").textContent =
       `Роутер: ${r.router.ms ?? "—"} мс · Провайдер: ${r.isp.ms ?? "—"} мс · ya.ru: ${r.ya.ms ?? "—"} мс · 1.1.1.1: ${r.cf.ms ?? "—"} мс`;
@@ -544,7 +553,10 @@ async function pollPing() {
     pingCf.push(r.cf.ms);
     if (pingLabels.length > 24) { pingLabels.shift(); pingRouter.shift(); pingIsp.shift(); pingYa.shift(); pingCf.shift(); }
     if (pingChart) pingChart.update();
-  } catch (e) {}
+  } catch (e) {
+    if (signal) throw e;
+    if (e?.name !== "AbortError") toast("Ошибка замера пинга: " + (e?.message || e), true);
+  }
 }
 
 function renderSpeedtest(history) {
@@ -580,16 +592,48 @@ async function runSpeedtest() {
 }
 
 // ---- BACKUPS ----
+const BACKUP_STATUS_META = {
+  verified: ["badge-green", "Проверен"],
+  legacy: ["badge-amber", "Старый формат"],
+  incomplete: ["badge-muted", "Не завершён"],
+  corrupt: ["badge-red", "Повреждён"],
+  unverified: ["badge-muted", "Без проверки"],
+};
+
+async function verifyBackupPassport(filename) {
+  const box = document.getElementById("backup-passport-box");
+  if (!filename) return;
+  try {
+    const d = await api(`/api/backups/verify/${encodeURIComponent(filename)}`);
+    const p = d.passport || {};
+    const [cls, lbl] = BACKUP_STATUS_META[d.status] || ["badge-muted", d.status || "—"];
+    if (box) {
+      box.style.display = "block";
+      box.innerHTML = `<div class="card" style="padding:12px"><div><b>Паспорт архива:</b> <span class="mono">${esc(d.name || filename)}</span> <span class="badge ${cls}">${esc(lbl)}</span></div><div class="card-sub" style="margin-top:6px">Формат: v${esc(String(p.format_version || d.format_version || 1))} · Файлов: ${esc(String(p.file_count ?? d.file_count ?? "—"))} · Размер: ${esc(String(d.size_kb ?? "—"))} КБ · SHA-256: <span class="mono">${esc(p.sha256 || d.sha256 || "—")}</span></div><div class="card-sub" style="margin-top:4px">${esc(p.verification_note || "")}</div></div>`;
+    }
+  } catch (e) {
+    toast("Ошибка проверки паспорта: " + e.message, true);
+  }
+}
+
 async function loadBackups() {
   try {
     const d = await api("/api/backups");
     document.getElementById("backup-next-run").textContent = `Следующий автобэкап: ${d.next_run}`;
-    document.getElementById("backups-tbody").innerHTML = d.backups.map(b => `<tr>
-      <td class="mono">${esc(b.name)}${b.sha256 ? ` <span class="badge ${b.sha256_ok ? 'badge-green' : 'badge-red'}" title="SHA-256: ${esc(b.sha256)}">${b.sha256_ok ? '✓ SHA256' : '⚠ SHA256'}</span>` : ""}</td>
-      <td>${esc(b.mtime)}</td>
-      <td>${b.size_kb} КБ</td>
-      <td><a class="btn btn-ghost btn-sm" href="/api/backups/download/${encodeURIComponent(b.name)}">⬇ Скачать</a></td>
-    </tr>`).join("") || '<tr><td colspan="4" class="card-sub">Архивов пока нет</td></tr>';
+    document.getElementById("backups-tbody").innerHTML = d.backups.map(b => {
+      const [sCls, sLabel] = BACKUP_STATUS_META[b.status] || ["badge-muted", b.status || "—"];
+      const canDl = b.downloadable !== false;
+      const dlBtn = canDl
+        ? `<a class="btn btn-ghost btn-sm" href="/api/backups/download/${encodeURIComponent(b.name)}">⬇ Скачать</a>`
+        : `<span class="badge badge-muted">Скачивание недоступно</span>`;
+      const passBtn = `<button class="btn btn-ghost btn-sm" data-action="verify-backup" data-file="${esc(b.name)}">📋 Паспорт</button>`;
+      return `<tr>
+        <td class="mono">${esc(b.name)} <span class="badge ${sCls}">${esc(sLabel)}</span>${b.sha256 ? ` <span class="badge ${b.sha256_ok ? 'badge-green' : 'badge-red'}" title="SHA-256: ${esc(b.sha256)}">${b.sha256_ok ? '✓ SHA256' : '⚠ SHA256'}</span>` : ""}</td>
+        <td>${esc(b.mtime)}</td>
+        <td>${b.size_kb} КБ</td>
+        <td><div class="row" style="gap:6px">${passBtn}${dlBtn}</div></td>
+      </tr>`;
+    }).join("") || '<tr><td colspan="4" class="card-sub">Архивов пока нет</td></tr>';
   } catch (e) { toast(e.message, true); }
 }
 
@@ -801,6 +845,7 @@ async function loadTopology(signal = undefined) {
     }
   } catch (e) {
     if (e && e.name === "AbortError") return;
+    if (signal) throw e;
     toast("Ошибка загрузки карты сети: " + e.message, true);
   }
 }
@@ -1090,6 +1135,8 @@ document.addEventListener("click", (ev) => {
     loadLogs(el.dataset.filter || "all");
   } else if (act === "run-scenario") {
     runScenarioById(Number(el.dataset.scenarioId || 0));
+  } else if (act === "verify-backup") {
+    verifyBackupPassport(el.dataset.file || "");
   } else if (act === "samsung-key") {
     samsungKey(el.dataset.key || "");
   } else if (act === "wol-pc") {
@@ -1132,6 +1179,7 @@ document.addEventListener("click", (ev) => {
 
 // ---- P3.1: LOCAL HOME SCENARIOS ----
 async function loadScenarios() {
+  if (window.ScenariosUI) return window.ScenariosUI.load();
   const box = document.getElementById("scenarios-list");
   if (!box) return;
   try {

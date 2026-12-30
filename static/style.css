@@ -388,3 +388,35 @@ tr.row-unknown { background: rgba(251, 113, 133, 0.07); }
 #tab-tv button:active, .dpad button:active {
   transform: scale(0.96);
 }
+
+/* ---- Release v1.4: Home Pulse, Network Quality Heatmap & Scenarios Editor ---- */
+.pulse-card { margin-bottom: 16px; border-left: 4px solid #64748b; }
+.pulse-card.pulse-ok { border-left-color: #34d399; }
+.pulse-card.pulse-degraded { border-left-color: #fbbf24; }
+.pulse-card.pulse-offline { border-left-color: #f87171; }
+.pulse-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.pulse-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.03); color: inherit; cursor: pointer; font-size: 13px; }
+.pulse-chip:hover { background: rgba(255,255,255,0.08); }
+.pulse-issues { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.pulse-issue-btn { text-align: left; padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(251,191,36,0.35); background: rgba(251,191,36,0.08); color: inherit; cursor: pointer; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
+.hm-row { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.hm-date { width: 42px; font-size: 11px; color: #94a3b8; font-family: monospace; flex-shrink: 0; }
+.hm-cells { display: grid; grid-template-columns: repeat(24, minmax(6px, 1fr)); gap: 3px; flex: 1; }
+.hm-cell { height: 14px; border-radius: 3px; display: block; }
+.hm-ok { background: #34d399; }
+.hm-degraded { background: #fbbf24; }
+.hm-outage { background: #f87171; }
+.hm-unobserved { background: #334155; }
+.incident-row { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,0.06); }
+
+.scenario-card { padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.02); margin-bottom: 8px; width: 100%; }
+.scenario-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sc-step-row { padding: 8px; border-radius: 8px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.07); margin-bottom: 8px; }
+.sc-run-step, .sc-history-row { display: flex; justify-content: space-between; gap: 8px; padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.05); flex-wrap: wrap; font-size: 13px; }
+
+@media (max-width: 480px) {
+  .topbar { padding-top: max(10px, env(safe-area-inset-top)); }
+  .mobile-nav { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  .pulse-chip { flex: 1 1 calc(50% - 6px); justify-content: space-between; }
+}
