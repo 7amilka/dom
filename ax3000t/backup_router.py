@@ -1,31 +1,47 @@
 import datetime
-import glob
-import hashlib
-import io
 import json
 import os
 import sys
-import tarfile
+from pathlib import Path
 import paramiko
 
-BASE_DIR = r"C:\Users\aidar\ax3000t"
-HOME_ADMIN_DIR = r"C:\Users\aidar\home-admin"
-KNOWN_HOSTS_PATH = os.path.join(HOME_ADMIN_DIR, "router_known_hosts")
-SSH_KEY_PATH = os.path.join(HOME_ADMIN_DIR, "router_ed25519")
-DEVICES_FILE = os.path.join(HOME_ADMIN_DIR, "devices.json")
-BACKUP_DIR = os.path.join(BASE_DIR, "backups", "auto")
+
+def _locate_home_admin_dir() -> Path:
+    env_dir = (os.environ.get("HOME_ADMIN_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    here = Path(__file__).resolve().parent
+    if (here.parent / "paths.py").is_file():
+        return here.parent
+    sibling = here.parent / "home-admin"
+    if (sibling / "paths.py").is_file():
+        return sibling
+    return here.parent
+
+
+HOME_ADMIN_DIR = _locate_home_admin_dir()
+if str(HOME_ADMIN_DIR) not in sys.path:
+    sys.path.insert(0, str(HOME_ADMIN_DIR))
+
+import paths
+from services.backup_store import publish_backup
+
+KNOWN_HOSTS_PATH = str(paths.ROUTER_KNOWN_HOSTS_FILE)
+SSH_KEY_PATH = str(paths.ROUTER_KEY_FILE)
+DEVICES_FILE = str(paths.DEVICES_FILE)
+BACKUP_DIR = str(paths.BACKUPS_DIR)
 LOG_FILE = os.path.join(BACKUP_DIR, "backup.log")
 KEEP_COUNT = 12
 
 
-def log(msg):
+def log(msg: str) -> None:
     os.makedirs(BACKUP_DIR, exist_ok=True)
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with open(LOG_FILE, "a", encoding="utf-8") as f:
         f.write(f"[{ts}] {msg}\n")
 
 
-def get_router_host():
+def get_router_host() -> str:
     try:
         with open(DEVICES_FILE, "r", encoding="utf-8") as f:
             ip = (json.load(f).get("router", {}).get("ip") or "").strip()
@@ -36,7 +52,7 @@ def get_router_host():
     return "router.lan"
 
 
-def main():
+def main() -> None:
     os.makedirs(BACKUP_DIR, exist_ok=True)
     if not os.path.isfile(KNOWN_HOSTS_PATH):
         raise RuntimeError(f"Pinned SSH host key file missing: {KNOWN_HOSTS_PATH}")
@@ -62,30 +78,11 @@ def main():
         print(msg)
         sys.exit(1)
 
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-        members = tf.getnames()
-        if not members:
-            raise RuntimeError("Empty tar.gz archive")
-
-    fname = datetime.datetime.now().strftime("ax3000t-config-%Y-%m-%d_%H-%M.tar.gz")
-    fpath = os.path.join(BACKUP_DIR, fname)
-    with open(fpath, "wb") as f:
-        f.write(data)
-
-    sha256_hex = hashlib.sha256(data).hexdigest()
-    with open(fpath + ".sha256", "w", encoding="utf-8") as f:
-        f.write(f"{sha256_hex}  {fname}\n")
-
-    files = sorted(glob.glob(os.path.join(BACKUP_DIR, "ax3000t-config-*.tar.gz")), key=os.path.getmtime, reverse=True)
-    removed = 0
-    for old in files[KEEP_COUNT:]:
-        try:
-            os.remove(old)
-            if os.path.exists(old + ".sha256"):
-                os.remove(old + ".sha256")
-            removed += 1
-        except OSError:
-            pass
+    res = publish_backup(BACKUP_DIR, data, keep_count=KEEP_COUNT)
+    fname = res["filename"]
+    members = res["members"]
+    sha256_hex = res["sha256"]
+    removed = res["rotated"]
 
     msg = f"OK: {fname} ({len(data)} bytes, {len(members)} files, sha256={sha256_hex[:12]}..., rotated={removed})"
     log(msg)

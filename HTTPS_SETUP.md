@@ -6,8 +6,8 @@
 1. Установите mkcert и caddy (например, через: winget install FiloSottile.mkcert CaddyServer.Caddy).
 2. Создайте локальный CA и сертификат для laptop.lan:
    mkcert -install
-   mkdir C:\Users\aidar\home-admin\certs
-   mkcert -cert-file C:\Users\aidar\home-admin\certs\laptop.lan.pem -key-file C:\Users\aidar\home-admin\certs\laptop.lan-key.pem laptop.lan localhost 127.0.0.1
+   mkdir <PROJECT_DIR>\certs
+   mkcert -cert-file <PROJECT_DIR>\certs\laptop.lan.pem -key-file <PROJECT_DIR>\certs\laptop.lan-key.pem laptop.lan localhost 127.0.0.1
 3. Скопируйте Caddyfile.example в Caddyfile и запустите:
-   caddy run --config C:\Users\aidar\home-admin\Caddyfile
+   caddy run --config <PROJECT_DIR>\Caddyfile
 4. Установите корневой сертификат mkcert (путь покажет mkcert -CAROOT) на iPhone и MacBook, чтобы Safari доверял https://laptop.lan:8443.

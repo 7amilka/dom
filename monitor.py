@@ -10,10 +10,12 @@ import threading
 import time
 import requests
 
-from common import BASE_DIR, write_json_atomic
+import paths
+from common import write_json_atomic
+from services.notifications import NotificationOutbox, ensure_outbox_schema
 
-HISTORY_DB = os.path.join(BASE_DIR, "history.db")
-NOTIF_FILE = os.path.join(BASE_DIR, "notifications.json")
+HISTORY_DB = str(paths.HISTORY_DB)
+NOTIF_FILE = str(paths.NOTIF_FILE)
 
 logger = logging.getLogger("home_admin.monitor")
 
@@ -21,26 +23,46 @@ _db_lock = threading.Lock()
 _notif_lock = threading.Lock()
 _mac_lock = threading.Lock()
 _health_lock = threading.Lock()
+_lifecycle_lock = threading.Lock()
 
 _mac_lookup = None
 _monitor_started = False
+_monitor_state = "stopped"  # stopped | starting | running | failed
 _monitor_thread = None
+_stop_event = threading.Event()
 _initialized_db_path = None
 
 # Monitor health state
 _last_monitor_ok_ts = 0.0
 _last_monitor_error = ""
+_last_sleep_gap = None
+_wan_is_down = False
+_wan_down_since = None
+_last_podkop_state = None
+_subsystem_health = {
+    "devices": {"ok": None, "error": "", "last_ok_ts": None},
+    "sqlite_sync": {"ok": None, "error": "", "last_ok_ts": None},
+    "wan": {"ok": None, "error": "", "last_ok_ts": None},
+    "podkop": {"ok": None, "error": "", "last_ok_ts": None},
+    "notifications": {"ok": None, "error": "", "last_ok_ts": None},
+}
 
-# Alert cooldown timestamps
+# Alert cooldown timestamps & wake-from-sleep threshold
 _last_alert_ts = {}
 ALERT_COOLDOWN_SEC = 900  # 15 minutes
 PRIVATE_MAC_PRUNE_DAYS = 30
+SLEEP_GAP_THRESHOLD_SEC = 180.0
 
 _LEGACY_DT_RE = re.compile(r"^(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}:\d{2})(?::(\d{2}))?$")
 
 
 def _now_iso() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _hour_key(dt: datetime.datetime | None = None) -> str:
+    d = dt or datetime.datetime.now()
+    return d.strftime("%Y-%m-%d %H:00")
 
 
 def _convert_legacy_ts(val: str) -> str:
@@ -88,7 +110,7 @@ def lookup_vendor(mac: str):
     return "Неизвестный производитель", False
 
 
-# ---------------- SQLITE PRESENCE HISTORY ----------------
+# ---------------- SQLITE PRESENCE HISTORY, EVENTS & QUALITY ----------------
 
 def _connect_db():
     conn = sqlite3.connect(HISTORY_DB, timeout=10)
@@ -118,7 +140,11 @@ def init_db(force: bool = False):
                     last_online INTEGER DEFAULT 0,
                     known INTEGER DEFAULT 0,
                     note TEXT DEFAULT '',
-                    icon TEXT DEFAULT ''
+                    icon TEXT DEFAULT '',
+                    room TEXT DEFAULT '',
+                    pos_x REAL,
+                    pos_y REAL,
+                    pinned INTEGER DEFAULT 0
                 )
             """)
             conn.execute("""
@@ -137,10 +163,35 @@ def init_db(force: bool = False):
                     event TEXT
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS system_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'info',
+                    device_mac TEXT DEFAULT '',
+                    title TEXT NOT NULL,
+                    details TEXT DEFAULT '',
+                    duration_sec REAL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS network_quality_hourly (
+                    hour_key TEXT PRIMARY KEY,
+                    checks_ok INTEGER DEFAULT 0,
+                    checks_fail INTEGER DEFAULT 0,
+                    unobserved_gap_sec REAL DEFAULT 0,
+                    outage_count INTEGER DEFAULT 0,
+                    max_outage_sec REAL DEFAULT 0,
+                    avg_ping_ms REAL,
+                    ping_samples INTEGER DEFAULT 0
+                )
+            """)
+            ensure_outbox_schema(conn)
 
             schema_version = conn.execute("PRAGMA user_version;").fetchone()[0]
 
-            # Lightweight schema migration for existing DBs
+            # Lightweight idempotent column migrations for devices_history
             cols = {r[1] for r in conn.execute("PRAGMA table_info(devices_history)").fetchall()}
             if "known" not in cols:
                 conn.execute("ALTER TABLE devices_history ADD COLUMN known INTEGER DEFAULT 0")
@@ -148,6 +199,14 @@ def init_db(force: bool = False):
                 conn.execute("ALTER TABLE devices_history ADD COLUMN note TEXT DEFAULT ''")
             if "icon" not in cols:
                 conn.execute("ALTER TABLE devices_history ADD COLUMN icon TEXT DEFAULT ''")
+            if "room" not in cols:
+                conn.execute("ALTER TABLE devices_history ADD COLUMN room TEXT DEFAULT ''")
+            if "pos_x" not in cols:
+                conn.execute("ALTER TABLE devices_history ADD COLUMN pos_x REAL")
+            if "pos_y" not in cols:
+                conn.execute("ALTER TABLE devices_history ADD COLUMN pos_y REAL")
+            if "pinned" not in cols:
+                conn.execute("ALTER TABLE devices_history ADD COLUMN pinned INTEGER DEFAULT 0")
 
             # Migrate legacy DD.MM.YYYY HH:MM timestamps to ISO-8601 (only until schema version 2)
             if schema_version < 2:
@@ -167,6 +226,23 @@ def init_db(force: bool = False):
                     if nts != (ts or ""):
                         conn.execute("UPDATE presence_events SET ts=? WHERE id=?", (nts, eid))
                 conn.execute("PRAGMA user_version = 2")
+                schema_version = 2
+
+            if schema_version < 3:
+                ensure_outbox_schema(conn)
+                conn.execute("PRAGMA user_version = 3")
+                schema_version = 3
+
+            if schema_version < 4:
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_sys_events_cat_ts ON system_events (category, id DESC)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_sys_events_mac ON system_events (device_mac, id DESC)")
+                conn.execute("PRAGMA user_version = 4")
+                schema_version = 4
+
+            if schema_version < 5:
+                from services.scenarios import ensure_scenarios_schema
+                ensure_scenarios_schema(conn)
+                conn.execute("PRAGMA user_version = 5")
 
             conn.commit()
             _initialized_db_path = HISTORY_DB
@@ -192,7 +268,16 @@ def prune_stale_private_macs(days: int = PRIVATE_MAC_PRUNE_DAYS) -> int:
             conn.close()
 
 
-def update_device_meta(mac: str, known=None, note=None, icon=None):
+def update_device_meta(
+    mac: str,
+    known=None,
+    note=None,
+    icon=None,
+    room=None,
+    pos_x=None,
+    pos_y=None,
+    pinned=None,
+):
     init_db()
     mac = (mac or "").strip().lower()
     with _db_lock:
@@ -200,29 +285,48 @@ def update_device_meta(mac: str, known=None, note=None, icon=None):
         conn.row_factory = sqlite3.Row
         try:
             row = conn.execute("SELECT * FROM devices_history WHERE mac=?", (mac,)).fetchone()
+            px = float(pos_x) if pos_x is not None else None
+            py = float(pos_y) if pos_y is not None else None
             if row is None:
                 conn.execute(
                     """INSERT INTO devices_history
-                       (mac, name, last_ip, vendor, is_private, first_seen, last_seen, online_count, last_online, known, note, icon)
-                       VALUES (?, '', '', '', ?, '', '', 0, 0, ?, ?, ?)""",
+                       (mac, name, last_ip, vendor, is_private, first_seen, last_seen,
+                        online_count, last_online, known, note, icon, room, pos_x, pos_y, pinned)
+                       VALUES (?, '', '', '', ?, '', '', 0, 0, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         mac,
                         1 if is_private_mac(mac) else 0,
                         1 if known else 0,
                         (note or "")[:120],
                         (icon or "")[:8],
+                        (room or "").strip()[:48],
+                        px,
+                        py,
+                        1 if pinned else 0,
                     ),
                 )
             else:
                 new_known = row["known"] if known is None else (1 if known else 0)
                 new_note = row["note"] if note is None else str(note).strip()[:120]
                 new_icon = row["icon"] if icon is None else str(icon).strip()[:8]
+                new_room = (row["room"] or "") if room is None else str(room).strip()[:48]
+                new_px = row["pos_x"] if pos_x is None else px
+                new_py = row["pos_y"] if pos_y is None else py
+                new_pinned = (row["pinned"] or 0) if pinned is None else (1 if pinned else 0)
                 conn.execute(
-                    "UPDATE devices_history SET known=?, note=?, icon=? WHERE mac=?",
-                    (new_known, new_note, new_icon, mac),
+                    """UPDATE devices_history
+                       SET known=?, note=?, icon=?, room=?, pos_x=?, pos_y=?, pinned=?
+                       WHERE mac=?""",
+                    (new_known, new_note, new_icon, new_room, new_px, new_py, new_pinned, mac),
                 )
             conn.commit()
-            updated = dict(conn.execute("SELECT mac, known, note, icon FROM devices_history WHERE mac=?", (mac,)).fetchone())
+            updated = dict(
+                conn.execute(
+                    "SELECT mac, known, note, icon, COALESCE(room, '') AS room, pos_x, pos_y, COALESCE(pinned, 0) AS pinned "
+                    "FROM devices_history WHERE mac=?",
+                    (mac,),
+                ).fetchone()
+            )
             return updated
         finally:
             conn.close()
@@ -247,18 +351,24 @@ def sync_devices_history(devices: list):
                 vendor, priv = lookup_vendor(mac)
                 d["vendor"] = vendor
                 d["is_private_mac"] = priv
-
                 row = existing.get(mac)
                 online_int = 1 if d.get("online") else 0
                 is_known = bool(row["known"]) if row else False
                 note = (row["note"] or "") if row else ""
                 icon = (row["icon"] or "") if row else ""
+                room = (row.get("room") or "") if row else ""
+                pos_x = row.get("pos_x") if row else None
+                pos_y = row.get("pos_y") if row else None
+                pinned = bool(row.get("pinned")) if row else False
 
-                # If user marked device as known, it's no longer flagged as unknown alert
                 effective_unknown = bool(d.get("unknown")) and not is_known
                 d["known"] = is_known
                 d["note"] = note
                 d["icon"] = icon
+                d["room"] = room
+                d["pos_x"] = pos_x
+                d["pos_y"] = pos_y
+                d["pinned"] = pinned
                 d["unknown"] = effective_unknown
 
                 if row is None:
@@ -267,8 +377,9 @@ def sync_devices_history(devices: list):
                     cnt = 1 if online_int else 0
                     conn.execute(
                         """INSERT INTO devices_history
-                           (mac, name, last_ip, vendor, is_private, first_seen, last_seen, online_count, last_online, known, note, icon)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '')""",
+                           (mac, name, last_ip, vendor, is_private, first_seen, last_seen,
+                            online_count, last_online, known, note, icon, room, pos_x, pos_y, pinned)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', '', NULL, NULL, 0)""",
                         (mac, d["name"], d.get("ip", ""), vendor, 1 if priv else 0, first_seen, last_seen, cnt, online_int),
                     )
                     if online_int:
@@ -336,12 +447,171 @@ def get_presence_history(limit: int = 80):
                 for r in conn.execute(
                     """SELECT mac, name, last_ip, vendor, is_private, first_seen, last_seen,
                               online_count, last_online, COALESCE(known, 0) AS known,
-                              COALESCE(note, '') AS note, COALESCE(icon, '') AS icon
+                              COALESCE(note, '') AS note, COALESCE(icon, '') AS icon,
+                              COALESCE(room, '') AS room, pos_x, pos_y, COALESCE(pinned, 0) AS pinned
                        FROM devices_history
                        ORDER BY last_online DESC, last_seen DESC"""
                 ).fetchall()
             ]
             return {"events": events, "devices": devices}
+        finally:
+            conn.close()
+
+
+# ---------------- SYSTEM EVENTS & HOURLY QUALITY ----------------
+
+def record_system_event(
+    category: str,
+    title: str,
+    details: str = "",
+    severity: str = "info",
+    device_mac: str = "",
+    duration_sec: float | None = None,
+) -> int:
+    init_db()
+    now_str = _now_iso()
+    with _db_lock:
+        conn = _connect_db()
+        try:
+            cur = conn.execute(
+                """INSERT INTO system_events (ts, category, severity, device_mac, title, details, duration_sec)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    now_str,
+                    str(category)[:40],
+                    str(severity)[:16],
+                    str(device_mac or "").strip().lower()[:32],
+                    str(title)[:160],
+                    str(details or "")[:500],
+                    float(duration_sec) if duration_sec is not None else None,
+                ),
+            )
+            conn.execute("DELETE FROM system_events WHERE id NOT IN (SELECT id FROM system_events ORDER BY id DESC LIMIT 1000)")
+            conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+
+def get_system_events(category: str | None = None, mac: str | None = None, limit: int = 100) -> list[dict]:
+    init_db()
+    lim = max(1, min(500, int(limit or 100)))
+    clauses = []
+    params: list = []
+    if category:
+        clauses.append("category = ?")
+        params.append(category.strip())
+    if mac:
+        clauses.append("device_mac = ?")
+        params.append(mac.strip().lower())
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(lim)
+    with _db_lock:
+        conn = _connect_db()
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                f"SELECT id, ts, category, severity, device_mac, title, details, duration_sec "
+                f"FROM system_events {where} ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def record_network_quality(
+    ok: bool | None = None,
+    ping_ms: float | None = None,
+    unobserved_gap_sec: float = 0.0,
+    outage_duration_sec: float | None = None,
+    hour_key: str | None = None,
+) -> None:
+    init_db()
+    hk = hour_key or _hour_key()
+    with _db_lock:
+        conn = _connect_db()
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute("SELECT * FROM network_quality_hourly WHERE hour_key = ?", (hk,)).fetchone()
+            if row is None:
+                checks_ok = 1 if ok is True else 0
+                checks_fail = 1 if ok is False else 0
+                gap = max(0.0, float(unobserved_gap_sec or 0.0))
+                outage_cnt = 1 if outage_duration_sec is not None else 0
+                max_out = float(outage_duration_sec) if outage_duration_sec is not None else 0.0
+                avg_p = float(ping_ms) if ping_ms is not None else None
+                p_samples = 1 if ping_ms is not None else 0
+                conn.execute(
+                    """INSERT INTO network_quality_hourly
+                       (hour_key, checks_ok, checks_fail, unobserved_gap_sec, outage_count, max_outage_sec, avg_ping_ms, ping_samples)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (hk, checks_ok, checks_fail, gap, outage_cnt, max_out, avg_p, p_samples),
+                )
+            else:
+                checks_ok = row["checks_ok"] + (1 if ok is True else 0)
+                checks_fail = row["checks_fail"] + (1 if ok is False else 0)
+                gap = (row["unobserved_gap_sec"] or 0.0) + max(0.0, float(unobserved_gap_sec or 0.0))
+                outage_cnt = row["outage_count"] + (1 if outage_duration_sec is not None else 0)
+                max_out = max(row["max_outage_sec"] or 0.0, float(outage_duration_sec or 0.0))
+                p_samples = row["ping_samples"] or 0
+                avg_p = row["avg_ping_ms"]
+                if ping_ms is not None:
+                    prev_sum = (avg_p or 0.0) * p_samples
+                    p_samples += 1
+                    avg_p = round((prev_sum + float(ping_ms)) / p_samples, 2)
+                conn.execute(
+                    """UPDATE network_quality_hourly
+                       SET checks_ok=?, checks_fail=?, unobserved_gap_sec=?, outage_count=?, max_outage_sec=?, avg_ping_ms=?, ping_samples=?
+                       WHERE hour_key=?""",
+                    (checks_ok, checks_fail, gap, outage_cnt, max_out, avg_p, p_samples, hk),
+                )
+            # Keep last 30 days of hourly buckets
+            cutoff = (datetime.datetime.now() - datetime.timedelta(days=30)).strftime("%Y-%m-%d %H:00")
+            conn.execute("DELETE FROM network_quality_hourly WHERE hour_key < ?", (cutoff,))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _aggregate_quality_window(conn: sqlite3.Connection, hours: int) -> dict:
+    cutoff = (datetime.datetime.now() - datetime.timedelta(hours=hours)).strftime("%Y-%m-%d %H:00")
+    rows = conn.execute(
+        "SELECT checks_ok, checks_fail, unobserved_gap_sec, outage_count, max_outage_sec, avg_ping_ms, ping_samples "
+        "FROM network_quality_hourly WHERE hour_key >= ?",
+        (cutoff,),
+    ).fetchall()
+    ok_sum = sum(r["checks_ok"] or 0 for r in rows)
+    fail_sum = sum(r["checks_fail"] or 0 for r in rows)
+    total = ok_sum + fail_sum
+    avail = round((ok_sum / total) * 100.0, 2) if total > 0 else None
+    gap_sec = sum(r["unobserved_gap_sec"] or 0.0 for r in rows)
+    outages = sum(r["outage_count"] or 0 for r in rows)
+    longest = max((r["max_outage_sec"] or 0.0 for r in rows), default=0.0)
+    p_total = sum(r["ping_samples"] or 0 for r in rows)
+    p_weighted = sum((r["avg_ping_ms"] or 0.0) * (r["ping_samples"] or 0) for r in rows if r["avg_ping_ms"] is not None)
+    avg_ping = round(p_weighted / p_total, 2) if p_total > 0 else None
+    return {
+        "availability_pct": avail,
+        "checks_ok": ok_sum,
+        "checks_fail": fail_sum,
+        "outage_count": outages,
+        "longest_outage_sec": round(longest, 1),
+        "unobserved_gap_min": round(gap_sec / 60.0, 1),
+        "avg_ping_ms": avg_ping,
+    }
+
+
+def get_network_quality_report() -> dict:
+    init_db()
+    with _db_lock:
+        conn = _connect_db()
+        conn.row_factory = sqlite3.Row
+        try:
+            return {
+                "last_24h": _aggregate_quality_window(conn, 24),
+                "last_7d": _aggregate_quality_window(conn, 24 * 7),
+            }
         finally:
             conn.close()
 
@@ -484,6 +754,17 @@ def send_telegram(text: str, category: str = "info", force: bool = False):
     return ok, status_msg
 
 
+outbox = NotificationOutbox(
+    db_path_getter=lambda: HISTORY_DB,
+    send_fn=lambda text, category="info": send_telegram(text, category=category),
+)
+
+
+def enqueue_notification(text: str, category: str = "info", dedup_key: str = ""):
+    init_db()
+    return outbox.enqueue(text=text, category=category, dedup_key=dedup_key)
+
+
 # ---------------- 60s BACKGROUND MONITOR ----------------
 
 def _can_alert(key: str) -> bool:
@@ -508,68 +789,251 @@ def _ping_ok(host: str) -> bool:
         return False
 
 
+def _set_subsystem(name: str, ok: bool, err: str = "") -> None:
+    with _health_lock:
+        entry = _subsystem_health.setdefault(name, {"ok": None, "error": "", "last_ok_ts": None})
+        entry["ok"] = ok
+        entry["error"] = err
+        if ok:
+            entry["last_ok_ts"] = int(time.time())
+
+
 def get_monitor_health() -> dict:
     with _health_lock:
         ok_ts = _last_monitor_ok_ts
         err = _last_monitor_error
-    alive = bool(_monitor_thread and _monitor_thread.is_alive())
+        subsystems = {k: dict(v) for k, v in _subsystem_health.items()}
+        sleep_gap = dict(_last_sleep_gap) if _last_sleep_gap else None
+    with _lifecycle_lock:
+        state = _monitor_state
+        alive = bool(_monitor_thread and _monitor_thread.is_alive())
     age_sec = int(time.time() - ok_ts) if ok_ts else None
     monitor_ok = alive and (ok_ts > 0) and (age_sec is not None and age_sec < 180) and not err
+    try:
+        outbox_stats = outbox.get_stats() if os.path.exists(HISTORY_DB) else None
+    except Exception:
+        outbox_stats = None
     return {
+        "state": state,
         "monitor_alive": alive,
         "monitor_ok": monitor_ok,
         "last_monitor_ok_ts": int(ok_ts) if ok_ts else None,
         "age_sec": age_sec,
         "last_monitor_error": err,
+        "subsystems": subsystems,
+        "last_sleep_gap": sleep_gap,
+        "outbox": outbox_stats,
     }
 
 
-def run_monitor_cycle(fetch_devices_fn, check_podkop_fn):
-    global _last_monitor_ok_ts, _last_monitor_error
+def run_monitor_cycle(fetch_devices_fn, check_podkop_fn, suppress_notifications: bool = False):
+    global _last_monitor_ok_ts, _last_monitor_error, _wan_is_down, _wan_down_since, _last_podkop_state
+    errors = []
+    devices = None
+    newly_unknown = []
+
+    # 1. Fetch devices
     try:
         devices = fetch_devices_fn()
-        newly_unknown = sync_devices_history(devices)
-        prune_stale_private_macs()
-        cfg = _load_notif()
+        _set_subsystem("devices", True)
+    except Exception as e:
+        msg = f"{type(e).__name__}: {str(e)[:120]}"
+        _set_subsystem("devices", False, msg)
+        errors.append(f"devices: {msg}")
+        logger.warning("Monitor devices fetch failed: %s", msg)
 
-        if cfg.get("enabled") and cfg.get("bot_token") and cfg.get("chat_id"):
+    # 2. SQLite sync & pruning
+    if devices is not None:
+        try:
+            newly_unknown = sync_devices_history(devices)
+            prune_stale_private_macs()
+            for d in newly_unknown:
+                record_system_event(
+                    category="device",
+                    severity="warning",
+                    device_mac=d.get("mac", ""),
+                    title=f"Новое устройство: {d.get('name') or d.get('mac')}",
+                    details=f"IP: {d.get('ip') or '—'}, вендор: {d.get('vendor') or '—'}",
+                )
+            _set_subsystem("sqlite_sync", True)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {str(e)[:120]}"
+            _set_subsystem("sqlite_sync", False, msg)
+            errors.append(f"sqlite_sync: {msg}")
+            logger.exception("Monitor sqlite_sync failed")
+
+    cfg = _load_notif()
+    notif_ready = bool(cfg.get("enabled") and cfg.get("bot_token") and cfg.get("chat_id"))
+
+    # 3. Notifications for unknown devices (enqueued into SQLite outbox)
+    if notif_ready and not suppress_notifications:
+        try:
             if cfg.get("alert_unknown_device"):
                 for d in newly_unknown:
                     if not d.get("known") and _can_alert("unk:" + d["mac"]):
-                        send_telegram(format_unknown_device_alert(d), category="unknown_device")
+                        enqueue_notification(
+                            format_unknown_device_alert(d),
+                            category="unknown_device",
+                            dedup_key="unk:" + d["mac"],
+                        )
+            _set_subsystem("notifications", True)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {str(e)[:120]}"
+            _set_subsystem("notifications", False, msg)
+            errors.append(f"notifications: {msg}")
 
-            if cfg.get("alert_wan_down"):
-                if not _ping_ok("1.1.1.1") and not _ping_ok("8.8.8.8"):
-                    if _can_alert("wan_down"):
-                        send_telegram("🔴 <b>Пропал интернет (WAN)</b>\n1.1.1.1 и 8.8.8.8 не отвечают.", category="wan_down")
+    # 4. WAN connectivity check & hourly quality recording
+    try:
+        wan_ok = _ping_ok("1.1.1.1") or _ping_ok("8.8.8.8")
+        if not wan_ok:
+            if not _wan_is_down:
+                _wan_is_down = True
+                _wan_down_since = time.time()
+                record_system_event("wan", "Пропал интернет (WAN)", "1.1.1.1 и 8.8.8.8 не отвечают", severity="error")
+            record_network_quality(ok=False)
+            if cfg.get("alert_wan_down") and notif_ready and not suppress_notifications and _can_alert("wan_down"):
+                enqueue_notification(
+                    "🔴 <b>Пропал интернет (WAN)</b>\n1.1.1.1 и 8.8.8.8 не отвечают.",
+                    category="wan_down",
+                    dedup_key="wan_down",
+                )
+        else:
+            outage_dur = None
+            if _wan_is_down:
+                outage_dur = max(0.0, time.time() - (_wan_down_since or time.time()))
+                _wan_is_down = False
+                _wan_down_since = None
+                record_system_event(
+                    "wan",
+                    "Интернет (WAN) восстановлен",
+                    f"Длительность сбоя: {int(outage_dur)} с",
+                    severity="info",
+                    duration_sec=outage_dur,
+                )
+                if cfg.get("alert_wan_down") and notif_ready and not suppress_notifications:
+                    enqueue_notification(
+                        "🟢 <b>Интернет восстановлен</b>",
+                        category="wan_up",
+                        dedup_key="wan_up",
+                    )
+            record_network_quality(ok=True, outage_duration_sec=outage_dur)
+        _set_subsystem("wan", True)
+    except Exception as e:
+        msg = f"{type(e).__name__}: {str(e)[:120]}"
+        _set_subsystem("wan", False, msg)
+        errors.append(f"wan: {msg}")
 
-            if cfg.get("alert_podkop_down"):
-                podkop_state = check_podkop_fn()
-                if podkop_state == "stopped" or podkop_state is False:
-                    if _can_alert("podkop_down"):
-                        send_telegram("🛡️ <b>Podkop (sing-box) остановился</b> на роутере AX3000T.", category="podkop_down")
+    # 5. Podkop check
+    try:
+        podkop_state = check_podkop_fn()
+        if podkop_state in ("running", "stopped") and _last_podkop_state != podkop_state:
+            if _last_podkop_state is not None:
+                sev = "warning" if podkop_state == "stopped" else "info"
+                title = "Podkop (sing-box) остановился" if podkop_state == "stopped" else "Podkop (sing-box) запущен"
+                record_system_event("podkop", title, f"Состояние изменилось: {_last_podkop_state} -> {podkop_state}", severity=sev)
+            _last_podkop_state = podkop_state
+        if cfg.get("alert_podkop_down") and (podkop_state == "stopped" or podkop_state is False):
+            if notif_ready and not suppress_notifications and _can_alert("podkop_down"):
+                enqueue_notification(
+                    "🛡️ <b>Podkop (sing-box) остановился</b> на роутере AX3000T.",
+                    category="podkop_down",
+                    dedup_key="podkop_down",
+                )
+        _set_subsystem("podkop", True)
+    except Exception as e:
+        msg = f"{type(e).__name__}: {str(e)[:120]}"
+        _set_subsystem("podkop", False, msg)
+        errors.append(f"podkop: {msg}")
 
-        with _health_lock:
+    with _health_lock:
+        if not errors:
             _last_monitor_ok_ts = time.time()
             _last_monitor_error = ""
+        else:
+            _last_monitor_error = "; ".join(errors)[:240]
+
+
+def stop_monitor(timeout: float = 5.0):
+    global _monitor_started, _monitor_thread, _monitor_state
+    with _lifecycle_lock:
+        _stop_event.set()
+        t = _monitor_thread
+        _monitor_thread = None
+        _monitor_started = False
+        _monitor_state = "stopped"
+    if t and t.is_alive():
+        t.join(timeout=timeout)
+    outbox.stop(timeout=timeout)
+
+
+def start_monitor(fetch_devices_fn, check_podkop_fn, interval: float = 60.0, initial_delay: float = 2.0):
+    global _monitor_started, _monitor_thread, _monitor_state, _last_monitor_error, _last_sleep_gap
+    with _lifecycle_lock:
+        if _monitor_state == "running" and _monitor_thread is not None and _monitor_thread.is_alive():
+            return
+        _monitor_state = "starting"
+        _stop_event.clear()
+
+    try:
+        init_db()
     except Exception as e:
-        logger.exception("Background monitor cycle failed")
+        with _lifecycle_lock:
+            _monitor_state = "failed"
+            _monitor_started = False
         with _health_lock:
-            _last_monitor_error = f"{type(e).__name__}: {str(e)[:120]}"
+            _last_monitor_error = f"init_db: {type(e).__name__}: {str(e)[:120]}"
+        raise
 
-
-def start_monitor(fetch_devices_fn, check_podkop_fn):
-    global _monitor_started, _monitor_thread
-    if _monitor_started:
-        return
-    _monitor_started = True
-    init_db()
+    outbox.start()
 
     def _loop():
-        time.sleep(2)
-        while True:
-            run_monitor_cycle(fetch_devices_fn, check_podkop_fn)
-            time.sleep(60)
+        global _last_sleep_gap
+        if initial_delay > 0 and _stop_event.wait(initial_delay):
+            return
+        last_mono = time.monotonic()
+        last_wall = time.time()
+        first_iter = True
+        while not _stop_event.is_set():
+            cycle_start_mono = time.monotonic()
+            cycle_start_wall = time.time()
+            suppress = False
+            if not first_iter:
+                mono_gap = cycle_start_mono - last_mono
+                wall_gap = cycle_start_wall - last_wall
+                gap = max(mono_gap, wall_gap)
+                if gap > SLEEP_GAP_THRESHOLD_SEC:
+                    suppress = True
+                    with _health_lock:
+                        _last_sleep_gap = {
+                            "detected_at": int(cycle_start_wall),
+                            "gap_sec": round(gap, 1),
+                        }
+                    try:
+                        record_network_quality(unobserved_gap_sec=gap)
+                        record_system_event(
+                            "system",
+                            "Пробуждение после сна / паузы наблюдения",
+                            f"Пауза наблюдения {int(gap)} с; массовые алерты подавлены",
+                            severity="info",
+                            duration_sec=gap,
+                        )
+                    except Exception:
+                        pass
+                    logger.info("Wake-from-sleep gap detected (%.1fs); suppressing alert flood for recovery cycle", gap)
+            first_iter = False
 
-    _monitor_thread = threading.Thread(target=_loop, name="HomeAdminMonitor", daemon=True)
-    _monitor_thread.start()
+            run_monitor_cycle(fetch_devices_fn, check_podkop_fn, suppress_notifications=suppress)
+            last_mono = time.monotonic()
+            last_wall = time.time()
+
+            elapsed = last_mono - cycle_start_mono
+            wait_sec = max(1.0, float(interval) - elapsed)
+            if _stop_event.wait(wait_sec):
+                break
+
+    with _lifecycle_lock:
+        t = threading.Thread(target=_loop, name="HomeAdminMonitor", daemon=True)
+        t.start()
+        _monitor_thread = t
+        _monitor_started = True
+        _monitor_state = "running"

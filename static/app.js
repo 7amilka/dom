@@ -53,16 +53,95 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 }
 
+function updateFreshnessIndicator(data) {
+  const el = document.getElementById("data-freshness-badge");
+  if (!el || !data) return;
+  const stale = !!data.stale;
+  const age = typeof data.snapshot_age_seconds === "number" ? Math.round(data.snapshot_age_seconds) : 0;
+  el.classList.toggle("stale", stale);
+  if (stale) {
+    el.textContent = age > 0 ? `Устарело (${age} с)` : "Устаревшие данные";
+  } else if (age > 2) {
+    el.textContent = `Данные: ${age} с назад`;
+  } else {
+    el.textContent = "Актуально";
+  }
+}
+
+const pollManager = {
+  _inflight: new Map(),
+  _controllers: new Map(),
+  _timer: null,
+  _backoffMs: 5000,
+  _baseMs: 5000,
+  _maxMs: 30000,
+
+  async run(key, fn) {
+    if (this._inflight.has(key)) return;
+    const ctrl = new AbortController();
+    this._controllers.set(key, ctrl);
+    const p = (async () => {
+      try {
+        await fn(ctrl.signal);
+        this._backoffMs = this._baseMs;
+      } catch (e) {
+        if (e && e.name === "AbortError") return;
+        this._backoffMs = Math.min(this._maxMs, this._backoffMs * 2);
+      } finally {
+        this._inflight.delete(key);
+        if (this._controllers.get(key) === ctrl) this._controllers.delete(key);
+      }
+    })();
+    this._inflight.set(key, p);
+    return p;
+  },
+
+  abortAll() {
+    for (const ctrl of this._controllers.values()) {
+      try { ctrl.abort(); } catch (_) {}
+    }
+    this._controllers.clear();
+    this._inflight.clear();
+  },
+
+  scheduleNext() {
+    clearTimeout(this._timer);
+    if (document.hidden) return;
+    this._timer = setTimeout(async () => {
+      if (document.hidden) return;
+      if (activeTab === "overview") await this.run("router_stats", sig => loadRouterStats(sig));
+      else if (activeTab === "network") await this.run("ping", sig => pollPing(sig));
+      else if (activeTab === "topology") await this.run("topology", sig => loadTopology(sig));
+      this.scheduleNext();
+    }, this._backoffMs);
+  },
+
+  start() {
+    this.scheduleNext();
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        clearTimeout(this._timer);
+      } else {
+        this._backoffMs = this._baseMs;
+        refreshCurrentTab();
+        this.scheduleNext();
+      }
+    });
+  },
+};
+
 function switchTab(tab) {
+  pollManager.abortAll();
   activeTab = tab;
   document.querySelectorAll(".tab-section").forEach(s => s.classList.toggle("active", s.id === "tab-" + tab));
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
   document.getElementById("page-title").textContent = TAB_TITLES[tab] || "Домашняя сеть";
   refreshCurrentTab();
+  pollManager.scheduleNext();
 }
 
 function refreshCurrentTab() {
-  if (activeTab === "overview") { loadRouterStats(); loadServices(); loadDevicesCountOnly(); }
+  if (activeTab === "overview") { loadRouterStats(); loadServices(); loadDevicesCountOnly(); loadScenarios(); }
   else if (activeTab === "devices") { loadDevices(); loadStaticDhcp(); loadDeviceHistory(); }
   else if (activeTab === "topology") { loadTopology(); }
   else if (activeTab === "tv") { loadTvStatus(); }
@@ -162,9 +241,10 @@ function updateMonitorPill(h) {
   }
 }
 
-async function loadRouterStats() {
+async function loadRouterStats(signal = undefined) {
   try {
-    const d = await api("/api/router/stats");
+    const d = await api("/api/router/stats", signal ? { signal } : {});
+    updateFreshnessIndicator(d);
     const rx = d.wan_rx_kib_s ?? d.wan_rx_kbps ?? 0;
     const tx = d.wan_tx_kib_s ?? d.wan_tx_kbps ?? 0;
     document.getElementById("kpi-cpu").textContent = d.cpu_pct + "%";
@@ -590,24 +670,44 @@ window.addEventListener("DOMContentLoaded", () => {
   });
   initCharts();
   refreshCurrentTab();
-  setInterval(() => {
-    if (activeTab === "overview") loadRouterStats();
-    if (activeTab === "network") pollPing();
-  }, 5000);
+  pollManager.start();
 });
 
 // ---- UPGRADES V2: TOPOLOGY, HISTORY, TV REMOTE, TELEGRAM ----
 let topoNetwork = null;
+let topoNodes = null;
+let topoEdges = null;
 let topoHierarchical = true;
+
+function _topoOptions() {
+  return {
+    layout: topoHierarchical
+      ? { hierarchical: { enabled: true, direction: "UD", sortMethod: "directed", levelSeparation: 110, nodeSpacing: 150, treeSpacing: 170 } }
+      : { hierarchical: { enabled: false } },
+    physics: topoHierarchical
+      ? { enabled: false }
+      : { enabled: true, stabilization: { iterations: 120 }, barnesHut: { gravitationalConstant: -4500, springLength: 130 } },
+    interaction: { hover: true, tooltipDelay: 120, navigationButtons: false, zoomView: true },
+  };
+}
+
+function fitTopology() {
+  if (topoNetwork) topoNetwork.fit({ animation: { duration: 250, easingFunction: "easeInOutQuad" } });
+}
 
 function toggleTopologyLayout() {
   topoHierarchical = !topoHierarchical;
   const btn = document.getElementById("btn-topo-layout");
   if (btn) btn.textContent = topoHierarchical ? "Режим: Иерархия" : "Режим: Граф (Force)";
-  loadTopology();
+  if (topoNetwork) {
+    topoNetwork.setOptions(_topoOptions());
+    setTimeout(() => fitTopology(), 80);
+  } else {
+    loadTopology();
+  }
 }
 
-async function loadTopology() {
+async function loadTopology(signal = undefined) {
   const box = document.getElementById("topology-canvas");
   const detail = document.getElementById("topology-detail");
   if (!box) return;
@@ -616,7 +716,7 @@ async function loadTopology() {
     return;
   }
   try {
-    const d = await api("/api/topology");
+    const d = await api("/api/topology", signal ? { signal } : {});
     const nodeColors = {
       internet: { background: "#0284c7", border: "#38bdf8", font: { color: "#f8fafc" } },
       router:   { background: "#4f46e5", border: "#818cf8", font: { color: "#f8fafc" } },
@@ -625,55 +725,82 @@ async function loadTopology() {
       offline:  { background: "#1f2937", border: "#475569", font: { color: "#94a3b8" } },
       unknown:  { background: "#78350f", border: "#fbbf24", font: { color: "#fef3c7" } },
     };
-    const nodes = new vis.DataSet((d.nodes || []).map(n => ({
-      id: n.id,
-      label: n.label,
-      level: n.level,
-      title: n.title,
-      meta: n.meta || null,
-      shape: n.group === "internet" || n.group === "router" ? "box" : "box",
-      margin: 8,
-      borderWidth: 2,
-      color: nodeColors[n.group] || nodeColors.online,
-      font: { color: (nodeColors[n.group] || nodeColors.online).font.color, size: 12, face: "Inter, system-ui, sans-serif" },
-    })));
-    const edges = new vis.DataSet((d.edges || []).map(e => ({
+    const nextNodes = (d.nodes || []).map(n => {
+      const item = {
+        id: n.id,
+        label: n.label,
+        level: n.level,
+        title: n.title,
+        meta: n.meta || null,
+        room: n.room || "",
+        shape: "box",
+        margin: 8,
+        borderWidth: 2,
+        color: nodeColors[n.group] || nodeColors.online,
+        font: { color: (nodeColors[n.group] || nodeColors.online).font.color, size: 12, face: "Inter, system-ui, sans-serif" },
+      };
+      if (!topoHierarchical && n.pinned && typeof n.x === "number" && typeof n.y === "number") {
+        item.x = n.x;
+        item.y = n.y;
+      }
+      return item;
+    });
+    const nextEdges = (d.edges || []).map((e, idx) => ({
+      id: e.id || `e_${e.from}_${e.to}_${idx}`,
       from: e.from,
       to: e.to,
       dashes: !!e.dashes,
       color: { color: e.dashes ? "#475569" : "#38bdf8", opacity: e.dashes ? 0.45 : 0.75 },
       width: e.dashes ? 1 : 2,
       smooth: { type: "cubicBezier" },
-    })));
+    }));
 
-    const options = {
-      layout: topoHierarchical
-        ? { hierarchical: { enabled: true, direction: "UD", sortMethod: "directed", levelSeparation: 110, nodeSpacing: 150, treeSpacing: 170 } }
-        : { hierarchical: { enabled: false } },
-      physics: topoHierarchical
-        ? { enabled: false }
-        : { enabled: true, stabilization: { iterations: 120 }, barnesHut: { gravitationalConstant: -4500, springLength: 130 } },
-      interaction: { hover: true, tooltipDelay: 120, navigationButtons: false, zoomView: true },
-    };
+    if (!topoNetwork || !topoNodes || !topoEdges) {
+      topoNodes = new vis.DataSet(nextNodes);
+      topoEdges = new vis.DataSet(nextEdges);
+      topoNetwork = new vis.Network(box, { nodes: topoNodes, edges: topoEdges }, _topoOptions());
+      topoNetwork.on("click", params => {
+        if (!detail || !params.nodes.length) return;
+        const node = topoNodes.get(params.nodes[0]);
+        if (!node) return;
+        if (node.meta) {
+          const m = node.meta;
+          const sig = m.signal != null ? ` · Сигнал: ${m.signal} dBm` : "";
+          const room = m.room ? ` · Комната: <b>${esc(m.room)}</b>` : "";
+          detail.innerHTML =
+            `<b>${esc(m.name)}</b> (${esc(m.lan_domain || "без .lan")}) · IP: <code>${esc(m.ip || "—")}</code> · MAC: <code>${esc(m.mac)}</code>` +
+            `${room} · Производитель: <b>${esc(m.vendor || "—")}</b> · Канал: ${esc(m.band)}${sig}`;
+        } else {
+          detail.textContent = (node.title || node.label || "").replace(/\n/g, " — ");
+        }
+      });
+      topoNetwork.on("dragEnd", params => {
+        if (topoHierarchical || !params.nodes || !params.nodes.length) return;
+        const nid = params.nodes[0];
+        const node = topoNodes.get(nid);
+        if (!node || !node.meta || !node.meta.mac) return;
+        const pos = topoNetwork.getPositions([nid])[nid];
+        if (!pos) return;
+        api("/api/devices/meta", {
+          method: "POST",
+          body: JSON.stringify({ mac: node.meta.mac, pos_x: Math.round(pos.x), pos_y: Math.round(pos.y), pinned: true }),
+        }).catch(() => {});
+      });
+      setTimeout(() => { if (topoNetwork) topoNetwork.fit({ animation: false }); }, 80);
+    } else {
+      // Non-destructive in-place diff update: preserves zoom, pan, and selected node
+      const nextNodeIds = new Set(nextNodes.map(n => n.id));
+      const staleNodeIds = topoNodes.getIds().filter(id => !nextNodeIds.has(id));
+      if (staleNodeIds.length) topoNodes.remove(staleNodeIds);
+      topoNodes.update(nextNodes);
 
-    if (topoNetwork) { topoNetwork.destroy(); topoNetwork = null; }
-    topoNetwork = new vis.Network(box, { nodes, edges }, options);
-    topoNetwork.on("click", params => {
-      if (!detail || !params.nodes.length) return;
-      const node = nodes.get(params.nodes[0]);
-      if (!node) return;
-      if (node.meta) {
-        const m = node.meta;
-        const sig = m.signal != null ? ` · Сигнал: ${m.signal} dBm` : "";
-        detail.innerHTML =
-          `<b>${esc(m.name)}</b> (${esc(m.lan_domain || "без .lan")}) · IP: <code>${esc(m.ip || "—")}</code> · MAC: <code>${esc(m.mac)}</code> · ` +
-          `Производитель: <b>${esc(m.vendor || "—")}</b> · Канал: ${esc(m.band)}${sig}`;
-      } else {
-        detail.textContent = (node.title || node.label || "").replace(/\n/g, " — ");
-      }
-    });
-    setTimeout(() => { if (topoNetwork) topoNetwork.fit({ animation: false }); }, 80);
+      const nextEdgeIds = new Set(nextEdges.map(e => e.id));
+      const staleEdgeIds = topoEdges.getIds().filter(id => !nextEdgeIds.has(id));
+      if (staleEdgeIds.length) topoEdges.remove(staleEdgeIds);
+      topoEdges.update(nextEdges);
+    }
   } catch (e) {
+    if (e && e.name === "AbortError") return;
     toast("Ошибка загрузки карты сети: " + e.message, true);
   }
 }
@@ -708,27 +835,38 @@ async function loadDeviceHistory() {
 }
 
 // ---- TV REMOTE (LG webOS + SAMSUNG) ----
+const TV_STATE_META = {
+  ready: { cls: "badge-emerald", label: "Готов" },
+  connecting: { cls: "badge-amber", label: "Подключение…" },
+  awaiting_confirmation: { cls: "badge-amber", label: "Подтвердите на ТВ" },
+  pairing_required: { cls: "badge-amber", label: "Нужно сопряжение" },
+  no_response: { cls: "badge-rose", label: "Нет ответа" },
+  off: { cls: "badge-muted", label: "Выключен" },
+};
+
 async function loadTvStatus() {
   try {
     const lg = await api("/api/tv/lg/status");
     const lgBadge = document.getElementById("lg-badge");
     const lgMsg = document.getElementById("lg-status-msg");
+    const st = TV_STATE_META[lg.state] || (lg.online ? TV_STATE_META.ready : TV_STATE_META.off);
     if (lgBadge) {
-      lgBadge.className = "badge " + (lg.online ? "badge-emerald" : "badge-muted");
-      lgBadge.textContent = lg.online ? (lg.paired ? "Онлайн · Сопряжён" : "Онлайн") : "Выключен";
+      lgBadge.className = "badge " + st.cls;
+      lgBadge.textContent = lg.state === "ready" && lg.paired ? "Онлайн · Сопряжён" : st.label;
     }
-    if (lgMsg) lgMsg.textContent = lg.message || (lg.online ? "Готов к управлению" : "Выключен");
+    if (lgMsg) lgMsg.textContent = lg.message || st.label;
   } catch (e) {}
 
   try {
     const sam = await api("/api/tv/samsung/status");
     const sBadge = document.getElementById("samsung-badge");
     const sMsg = document.getElementById("samsung-status-msg");
+    const st = TV_STATE_META[sam.state] || (sam.online ? TV_STATE_META.ready : TV_STATE_META.off);
     if (sBadge) {
-      sBadge.className = "badge " + (sam.online ? "badge-emerald" : "badge-muted");
-      sBadge.textContent = sam.online ? "Онлайн" : "Выключен";
+      sBadge.className = "badge " + st.cls;
+      sBadge.textContent = sam.state === "ready" ? "Онлайн · Готов" : st.label;
     }
-    if (sMsg) sMsg.textContent = sam.message || (sam.online ? "Готов к управлению" : "Выключен");
+    if (sMsg) sMsg.textContent = sam.message || st.label;
   } catch (e) {}
 }
 
@@ -934,8 +1072,8 @@ document.addEventListener("click", (ev) => {
     lgAction("/api/tv/lg/launch", { app_id: el.dataset.appId || "" });
   } else if (act === "call") {
     const fnMap = {
-      addPodkopDomain, checkPodkopDomain, loadControls, loadDeviceHistory, loadDevices,
-      loadLgApps, loadLgInputs, loadServices, loadStaticDhcp, loadTelegramLog, loadTopology,
+      addPodkopDomain, checkPodkopDomain, fitTopology, loadControls, loadDeviceHistory, loadDevices,
+      loadLgApps, loadLgInputs, loadScenarios, loadServices, loadStaticDhcp, loadTelegramLog, loadTopology,
       logout, logoutAll, openPasswordModal, openPinModal, pauseAdblock, pollPing,
       rebootJarvis, rebootRouter, refreshCurrentTab, reloadWifi, resumeAdblock,
       runBackupNow, runDiagNslookup, runDiagPing, runSpeedtest, saveSamsungConfig,
@@ -950,6 +1088,8 @@ document.addEventListener("click", (ev) => {
     editAdblockList(el.dataset.listType || "allowed", el.dataset.op || "add");
   } else if (act === "load-logs") {
     loadLogs(el.dataset.filter || "all");
+  } else if (act === "run-scenario") {
+    runScenarioById(Number(el.dataset.scenarioId || 0));
   } else if (act === "samsung-key") {
     samsungKey(el.dataset.key || "");
   } else if (act === "wol-pc") {
@@ -963,3 +1103,67 @@ document.addEventListener("click", (ev) => {
     lgAction(el.dataset.url || "/api/tv/lg/volume", payload);
   }
 });
+
+// ---- P2.4: Pointer Events one-handed repeat guard for TV volume/channel buttons ----
+(function initTvPointerRepeat() {
+  let holdTimer = null;
+  let repeatTimer = null;
+  function stopRepeat() {
+    clearTimeout(holdTimer);
+    clearInterval(repeatTimer);
+    holdTimer = null;
+    repeatTimer = null;
+  }
+  document.addEventListener("pointerdown", e => {
+    const el = e.target.closest("[data-repeat='true']");
+    if (!el) return;
+    stopRepeat();
+    holdTimer = setTimeout(() => {
+      repeatTimer = setInterval(() => {
+        const act = el.dataset.action;
+        if (act === "samsung-key") samsungKey(el.dataset.key || "");
+        else if (act === "lg-volume") lgAction(el.dataset.url || "/api/tv/lg/volume", { action: el.dataset.volAction || "" });
+      }, 380);
+    }, 450);
+  });
+  ["pointerup", "pointercancel", "pointerleave"].forEach(ev => document.addEventListener(ev, stopRepeat));
+  window.addEventListener("blur", stopRepeat);
+})();
+
+// ---- P3.1: LOCAL HOME SCENARIOS ----
+async function loadScenarios() {
+  const box = document.getElementById("scenarios-list");
+  if (!box) return;
+  try {
+    const d = await api("/api/scenarios");
+    const list = d.scenarios || [];
+    if (!list.length) {
+      box.innerHTML = '<span class="card-sub">Сценариев пока нет</span>';
+      return;
+    }
+    box.innerHTML = list.map(sc =>
+      `<button class="btn btn-ghost btn-sm" data-action="run-scenario" data-scenario-id="${sc.id}" title="${esc(sc.description || sc.name)}">${esc(sc.icon || "⚡")} ${esc(sc.name)}</button>`
+    ).join("");
+  } catch (e) {
+    box.innerHTML = '<span class="card-sub">Не удалось загрузить сценарии</span>';
+  }
+}
+
+async function runScenarioById(id) {
+  if (!id) return;
+  const st = document.getElementById("scenarios-status");
+  if (st) st.textContent = "Выполнение сценария…";
+  try {
+    const d = await api(`/api/scenarios/${id}/run`, { method: "POST", body: JSON.stringify({}) });
+    const run = d.run || {};
+    const ok = run.status === "ok";
+    const summary = ok
+      ? `Сценарий «${run.scenario_name || id}» выполнен`
+      : `Сценарий «${run.scenario_name || id}»: ${run.error || run.status}`;
+    if (st) st.textContent = summary;
+    toast(summary, !ok);
+  } catch (e) {
+    if (st) st.textContent = "Ошибка запуска: " + e.message;
+    toast(e.message, true);
+  }
+}

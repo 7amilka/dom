@@ -10,10 +10,11 @@ import threading
 import time
 
 import monitor
-from common import BASE_DIR, write_json_atomic
+import paths
+from common import write_json_atomic
 
-AUTH_FILE = os.path.join(BASE_DIR, "auth.json")
-PASSWORD_FILE = os.path.join(BASE_DIR, "admin-password.txt")
+AUTH_FILE = str(paths.AUTH_FILE)
+PASSWORD_FILE = str(paths.PASSWORD_FILE)
 SESSION_COOKIE = "home_admin_session"
 SESSION_TTL = 7 * 24 * 3600  # 7 days
 PBKDF2_ITERS = 200_000

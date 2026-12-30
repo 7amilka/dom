@@ -9,10 +9,10 @@
   <meta name="theme-color" content="#070b14">
   <meta name="csrf-token" content="{{ csrf_token }}">
   <title>Мой Дом · AX3000T</title>
-  <link rel="stylesheet" href="/static/style.css?v=3">
+  <link rel="stylesheet" href="/static/style.css?v=4">
   <script src="/static/chart.umd.min.js" defer></script>
   <script src="/static/vis-network.min.js" defer></script>
-  <script src="/static/app.js?v=5" defer></script>
+  <script src="/static/app.js?v=7" defer></script>
 </head>
 <body>
 <div class="app-shell">
@@ -52,6 +52,7 @@
         <span class="mobile-only-actions"><button class="btn btn-ghost btn-sm" data-action="call" data-fn="openPasswordModal" title="Сменить пароль">🔑</button><button class="btn btn-ghost btn-sm" data-action="call" data-fn="logout" title="Выйти">🚪</button></span>
         <span class="status-pill" id="router-pill"><span class="dot"></span> AX3000T онлайн</span>
         <span class="status-pill" id="monitor-pill" title="Фоновый мониторинг"><span class="dot"></span> Монитор: …</span>
+        <span class="status-pill freshness-pill" id="data-freshness-badge" title="Актуальность данных">Актуально</span>
         <button class="btn btn-ghost btn-sm" data-action="call" data-fn="refreshCurrentTab">↻ Обновить</button>
         <button class="btn btn-ghost btn-sm" data-action="call" data-fn="openPasswordModal" title="Сменить пароль">🔑</button>
         <button class="btn btn-ghost btn-sm" data-action="call" data-fn="logout" title="Выйти">Выйти</button>
@@ -115,6 +116,19 @@
           </div>
           <div class="grid grid-3" id="services-grid">
             <div class="card-sub">Загрузка сервисов...</div>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Быстрые сценарии</div>
+              <div class="card-sub" id="scenarios-status">Локальные сценарии с белым списком действий</div>
+            </div>
+            <button class="btn btn-ghost btn-sm" data-action="call" data-fn="loadScenarios">↻ Обновить</button>
+          </div>
+          <div class="chip-list" id="scenarios-list">
+            <span class="card-sub">Загрузка сценариев...</span>
           </div>
         </div>
       </section>
@@ -469,6 +483,7 @@
             </div>
             <div class="row">
               <button class="btn btn-ghost btn-sm" id="btn-topo-layout" data-action="call" data-fn="toggleTopologyLayout">Режим: Иерархия</button>
+              <button class="btn btn-ghost btn-sm" id="btn-topo-fit" data-action="call" data-fn="fitTopology">⌖ По размеру</button>
               <button class="btn btn-primary btn-sm" data-action="call" data-fn="loadTopology">↻ Обновить карту</button>
             </div>
           </div>
@@ -497,12 +512,12 @@
             </div>
 
             <div class="row" style="margin-bottom:14px">
-              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="vol_down">🔉 Громкость -</button>
-              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="vol_up">🔊 Громкость +</button>
+              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="vol_down" data-repeat="true">🔉 Громкость -</button>
+              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="vol_up" data-repeat="true">🔊 Громкость +</button>
               <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="mute" data-mute="true">🔇 Mute</button>
               <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="mute" data-mute="false">🔊 Unmute</button>
-              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="ch_down">⬇ Канал -</button>
-              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="ch_up">⬆ Канал +</button>
+              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="ch_down" data-repeat="true">⬇ Канал -</button>
+              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="ch_up" data-repeat="true">⬆ Канал +</button>
             </div>
 
             <div class="kpi-label">Отправить уведомление на экран ТВ</div>
@@ -549,10 +564,10 @@
             </div>
 
             <div class="row" style="justify-content:center;margin-top:12px">
-              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_VOLDOWN">🔉 Vol -</button>
-              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_VOLUP">🔊 Vol +</button>
-              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_CHDOWN">⬇ CH -</button>
-              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_CHUP">⬆ CH +</button>
+              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_VOLDOWN" data-repeat="true">🔉 Vol -</button>
+              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_VOLUP" data-repeat="true">🔊 Vol +</button>
+              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_CHDOWN" data-repeat="true">⬇ CH -</button>
+              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_CHUP" data-repeat="true">⬆ CH +</button>
             </div>
             <details style="margin-top:12px">
               <summary class="card-sub" style="cursor:pointer">⚙️ Настройки H-series (Token / Session ID)</summary>
