@@ -1,0 +1,21 @@
+# Secrets & runtime state (never commit)
+auth.json
+admin-password.txt
+tv_config.json
+devices.json
+router_ed25519
+router_ed25519.pub
+router_known_hosts
+history.db
+history.db-wal
+history.db-shm
+server.log
+server.log.*
+panel.pid
+
+# Python caches & backups
+__pycache__/
+*.pyc
+.pytest_cache/
+_backup_*/
+.venv/

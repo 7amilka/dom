@@ -1,0 +1,9 @@
+# Optional local HTTPS reverse proxy for Home Admin (Caddy + mkcert)
+# See HTTPS_SETUP.md for 1-step setup.
+
+laptop.lan:8443 {
+    tls C:\Users\aidar\home-admin\certs\laptop.lan.pem C:\Users\aidar\home-admin\certs\laptop.lan-key.pem
+    reverse_proxy 127.0.0.1:8090 {
+        header_up X-Forwarded-Proto https
+    }
+}
