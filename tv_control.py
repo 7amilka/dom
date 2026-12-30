@@ -5,6 +5,8 @@ import logging
 import queue
 import socket
 import threading
+import time
+import uuid
 
 import paths
 from common import load_devices_config, write_json_atomic
@@ -23,8 +25,26 @@ TV_STATES = {
 }
 
 
+_TV_QUEUE_STOP = object()
+
+
+class _TVCommandTask:
+    """Tracked TV command with deadline and explicit execution state."""
+
+    def __init__(self, fn, deadline: float):
+        self.command_id = uuid.uuid4().hex[:10]
+        self.fn = fn
+        self.created_at = time.monotonic()
+        self.deadline = deadline
+        self.state = "pending"  # pending | running | completed | failed | expired_before_start | result_unknown
+        self.done_event = threading.Event()
+        self.result = None
+        self.error: Exception | None = None
+        self.lock = threading.Lock()
+
+
 class _TVCommandQueue:
-    """Bounded per-TV sequential command queue with timeout & error isolation."""
+    """Bounded per-TV sequential command queue with deadline enforcement & controlled shutdown."""
 
     def __init__(self, name: str, max_pending: int = 5, default_timeout: float = 12.0):
         self.name = name
@@ -45,34 +65,83 @@ class _TVCommandQueue:
 
     def _run(self) -> None:
         while True:
-            fn, result_box, done_evt = self._queue.get()
+            item = self._queue.get()
+            if item is _TV_QUEUE_STOP:
+                self._queue.task_done()
+                return
+            task: _TVCommandTask = item
+            with task.lock:
+                if task.state != "pending" or time.monotonic() > task.deadline:
+                    task.state = "expired_before_start"
+                    task.done_event.set()
+                    self._queue.task_done()
+                    continue
+                task.state = "running"
             try:
-                result_box["value"] = fn()
+                val = task.fn()
+                with task.lock:
+                    task.result = val
+                    if task.state == "running":
+                        task.state = "completed"
             except Exception as e:
-                result_box["error"] = e
+                with task.lock:
+                    task.error = e
+                    if task.state == "running":
+                        task.state = "failed"
             finally:
-                done_evt.set()
+                task.done_event.set()
                 self._queue.task_done()
 
     def submit(self, fn, timeout: float | None = None):
         self._ensure_worker()
-        done_evt = threading.Event()
-        result_box: dict = {}
-        try:
-            self._queue.put_nowait((fn, result_box, done_evt))
-        except queue.Full:
-            return False, {"error": "Очередь команд ТВ переполнена (максимум 5), подождите"}
-
         wait_sec = float(timeout if timeout is not None else self.default_timeout)
-        if not done_evt.wait(timeout=wait_sec):
-            self.set_state("no_response")
-            return False, {"error": "Телевизор не ответил вовремя (таймаут команды)"}
+        task = _TVCommandTask(fn, deadline=time.monotonic() + wait_sec)
+        try:
+            self._queue.put_nowait(task)
+        except queue.Full:
+            return False, {"error": "Очередь команд ТВ переполнена (максимум 5), подождите", "state": "rejected"}
 
-        if "error" in result_box:
-            exc = result_box["error"]
-            logger.warning("TV queue [%s] command failed: %s", self.name, type(exc).__name__)
-            return False, {"error": "Ошибка выполнения команды ТВ. Подробности записаны в server.log."}
-        return result_box["value"]
+        if not task.done_event.wait(timeout=wait_sec):
+            with task.lock:
+                if task.state == "pending":
+                    task.state = "expired_before_start"
+                    st = "expired_before_start"
+                    msg = "Телевизор не ответил вовремя (команда истекла в очереди до выполнения)"
+                elif task.state == "running":
+                    task.state = "result_unknown"
+                    st = "result_unknown"
+                    msg = "Таймаут ожидания ответа ТВ (команда уже отправлена, результат неизвестен)"
+                else:
+                    st = task.state
+                    msg = "Телевизор не ответил вовремя (таймаут команды)"
+            self.set_state("no_response")
+            return False, {"error": msg, "state": st, "command_id": task.command_id}
+
+        with task.lock:
+            st = task.state
+            err = task.error
+            val = task.result
+
+        if st == "expired_before_start":
+            self.set_state("no_response")
+            return False, {"error": "Команда ТВ истекла до начала выполнения", "state": st, "command_id": task.command_id}
+        if err is not None:
+            logger.warning("TV queue [%s] command failed: %s", self.name, type(err).__name__)
+            return False, {"error": "Ошибка выполнения команды ТВ. Подробности записаны в server.log.", "state": "failed", "command_id": task.command_id}
+        return val
+
+    def shutdown(self, timeout: float = 5.0) -> bool:
+        with self._lock:
+            t = self._worker
+            self._worker = None
+        if t is None or not t.is_alive():
+            return True
+        try:
+            self._queue.put(_TV_QUEUE_STOP, timeout=1.0)
+        except queue.Full:
+            pass
+        t.join(timeout=timeout)
+        return not t.is_alive()
 
     def pending_count(self) -> int:
         return self._queue.qsize()

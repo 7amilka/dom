@@ -65,6 +65,9 @@ def test_monotonic_wait_avoids_drift_and_burst_catchup(isolated_env, monkeypatch
         return False
 
     monkeypatch.setattr(monitor._stop_event, "wait", fake_wait)
+    # Keep the cycle independent of ICMP/WAN availability in CI and offline hosts.
+    monkeypatch.setattr(monitor, "_ping_measure_ms", lambda host: 1.0)
+    monkeypatch.setattr(monitor, "_ping_ok", lambda host: True)
 
     def slow_fetch():
         time.sleep(0.05)

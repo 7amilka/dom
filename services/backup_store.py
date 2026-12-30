@@ -217,21 +217,23 @@ def inspect_backup(fpath: str | os.PathLike) -> dict:
             sha_ok = False
 
     is_legacy_name = bool(LEGACY_BACKUP_RE.match(fname))
-    fmt_ver = 2 if (meta and meta.get("format_version", 1) >= 2) or V2_BACKUP_RE.match(fname) else 1
+    is_v2_name = bool(V2_BACKUP_RE.match(fname))
+    meta_valid_v2 = isinstance(meta, dict) and meta.get("format_version", 1) >= 2 and meta.get("status") != "incomplete"
+    fmt_ver = 2 if (meta_valid_v2 or is_v2_name) else 1
 
     if not tar_ok or sha_ok is False:
         status = "corrupt"
-    elif meta and meta.get("status") == "incomplete":
+    elif isinstance(meta, dict) and meta.get("status") == "incomplete":
         status = "incomplete"
+    elif is_v2_name:
+        # For v2 backups, .tar.gz + valid .sha256 + valid .meta.json passport are all required
+        status = "verified" if (sha_ok is True and meta_valid_v2) else "incomplete"
+    elif is_legacy_name:
+        status = "legacy"
     elif sha_ok is True:
-        if meta and meta.get("format_version", 1) >= 2:
-            status = "verified"
-        elif is_legacy_name:
-            status = "legacy"
-        else:
-            status = "verified"
+        status = "verified"
     else:
-        status = "legacy" if is_legacy_name else "unverified"
+        status = "unverified"
 
     return {
         "name": fname,
@@ -244,7 +246,7 @@ def inspect_backup(fpath: str | os.PathLike) -> dict:
         "status": status,
         "format_version": fmt_ver,
         "file_count": file_count if file_count is not None else (meta.get("file_count") if isinstance(meta, dict) else None),
-        "downloadable": bool(SAFE_ARCHIVE_RE.match(fname) and status != "incomplete"),
+        "downloadable": bool(SAFE_ARCHIVE_RE.match(fname) and status not in ("incomplete", "corrupt")),
         "passport": {
             "format_version": fmt_ver,
             "created_at": (meta.get("created_at") if isinstance(meta, dict) else None) or mtime_str,

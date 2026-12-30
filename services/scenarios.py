@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import datetime
+import inspect
 import json
 import logging
 import sqlite3
 import threading
+import time
 import uuid
 from typing import Any, Callable
 
@@ -59,9 +61,62 @@ DEFAULT_SCENARIOS = [
     },
 ]
 
+MAX_CONCURRENT_RUNS = 3
+
+
+class ScenarioBusyError(RuntimeError):
+    """Raised when max concurrent scenarios or same-device lock prevents starting a run."""
+
+
+def _action_device_key(action: str) -> str | None:
+    if action.startswith("tv_lg_"):
+        return "tv_lg"
+    if action.startswith("tv_samsung_"):
+        return "tv_samsung"
+    if action == "backup_run":
+        return "backup"
+    if action in ("adblock_pause", "adblock_resume"):
+        return "adblock"
+    if action == "wol":
+        return "wol"
+    return None
+
+
 _runs_lock = threading.Lock()
 _active_cancels: dict[str, threading.Event] = {}
 _active_threads: dict[str, threading.Thread] = {}
+_active_scenario_ids: dict[str, int] = {}
+_active_devices: dict[str, set[str]] = {}
+
+
+def recover_interrupted_runs() -> int:
+    """Mark leftover running scenario_runs from a previous process as interrupted/result_unknown."""
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT id, steps_status_json FROM scenario_runs WHERE status = 'running'").fetchall()
+        recovered = 0
+        now = _now_iso()
+        for row in rows:
+            try:
+                steps = json.loads(row["steps_status_json"] or "[]")
+            except Exception:
+                steps = []
+            for s in steps:
+                if s.get("status") == "running":
+                    s["status"] = "result_unknown"
+                    s["message"] = "Панель была перезапущена во время выполнения шага (результат неизвестен)"
+                elif s.get("status") == "pending":
+                    s["status"] = "skipped"
+                    s["message"] = "Прервано перезапуском панели"
+            conn.execute(
+                "UPDATE scenario_runs SET status=?, finished_at=?, steps_status_json=?, error=? WHERE id=? AND status='running'",
+                ("interrupted", now, json.dumps(steps, ensure_ascii=False), "Прервано перезапуском панели (result_unknown)", row["id"]),
+            )
+            recovered += 1
+        conn.commit()
+        return recovered
+    finally:
+        conn.close()
 
 
 def _now_iso() -> str:
@@ -336,7 +391,8 @@ def _update_run_row(run_id: str, status: str, steps_status: list[dict], finished
         conn.close()
 
 
-def _execute_step_with_timeout(fn: Callable[[], tuple[bool, str]], timeout_sec: float) -> tuple[bool, str]:
+def _execute_step_with_timeout(fn: Callable[[], tuple[bool, str]], timeout_sec: float) -> tuple[str, bool, str]:
+    """Execute a step with timeout. Returns (status, ok, message) where status is ok|error|result_unknown."""
     done = threading.Event()
     box: dict[str, Any] = {}
 
@@ -351,14 +407,30 @@ def _execute_step_with_timeout(fn: Callable[[], tuple[bool, str]], timeout_sec: 
     t = threading.Thread(target=_worker, name="ScenarioStep", daemon=True)
     t.start()
     if not done.wait(timeout=timeout_sec):
-        return False, f"Таймаут шага ({timeout_sec:.1f} с)"
+        return "result_unknown", False, f"Таймаут шага ({timeout_sec:.1f} с): действие продолжает выполняться, результат неизвестен (result_unknown)"
     if "error" in box:
         exc = box["error"]
-        return False, f"{type(exc).__name__}: {str(exc)[:120]}"
+        return "error", False, f"{type(exc).__name__}: {str(exc)[:120]}"
     res = box.get("result")
     if isinstance(res, tuple) and len(res) == 2:
-        return bool(res[0]), str(res[1])
-    return True, str(res or "OK")
+        ok = bool(res[0])
+        return ("ok" if ok else "error"), ok, str(res[1])
+    return "ok", True, str(res or "OK")
+
+
+def _invoke_executor(executor_fn, params: dict[str, Any], timeout_sec: float, cancel_evt: threading.Event):
+    try:
+        sig = inspect.signature(executor_fn)
+        kw: dict[str, Any] = {}
+        if "timeout_sec" in sig.parameters:
+            kw["timeout_sec"] = timeout_sec
+        if "deadline" in sig.parameters:
+            kw["deadline"] = time.monotonic() + timeout_sec
+        if "cancel_event" in sig.parameters:
+            kw["cancel_event"] = cancel_evt
+        return executor_fn(params, **kw)
+    except (TypeError, ValueError):
+        return executor_fn(params)
 
 
 def run_scenario(
@@ -389,9 +461,20 @@ def run_scenario(
     finally:
         conn.close()
 
+    needed_devices = {dk for s in steps if (dk := _action_device_key(s["action"])) is not None}
     cancel_evt = threading.Event()
     with _runs_lock:
+        if len(_active_cancels) >= MAX_CONCURRENT_RUNS:
+            raise ScenarioBusyError("Достигнут лимит одновременных сценариев, подождите завершения")
+        busy_devs = set().union(*_active_devices.values()) if _active_devices else set()
+        conflict = needed_devices & busy_devs
+        if conflict:
+            raise ScenarioBusyError(f"Устройство уже занято другим сценарием ({sorted(conflict)[0]})")
+        if int(scenario_id) in _active_scenario_ids.values():
+            raise ScenarioBusyError("Этот сценарий уже выполняется")
         _active_cancels[run_id] = cancel_evt
+        _active_devices[run_id] = needed_devices
+        _active_scenario_ids[run_id] = int(scenario_id)
 
     def _run_body():
         final_status = "ok"
@@ -414,11 +497,19 @@ def run_scenario(
                 timeout_sec = step["timeout_sec"]
 
                 if executors and action in executors:
-                    fn = lambda a=action, p=params: executors[a](p)  # noqa: E731
+                    fn = lambda a=action, p=params, ts=timeout_sec: _invoke_executor(executors[a], p, ts, cancel_evt)  # noqa: E731
                 else:
                     fn = lambda a=action, p=params: _default_execute_action(a, p)  # noqa: E731
 
-                ok, msg = _execute_step_with_timeout(fn, timeout_sec)
+                step_status, ok, msg = _execute_step_with_timeout(fn, timeout_sec)
+                if step_status == "result_unknown":
+                    steps_status[i]["status"] = "error"
+                    steps_status[i]["outcome"] = "result_unknown"
+                    steps_status[i]["result_unknown"] = True
+                    steps_status[i]["message"] = msg
+                    final_status = "error"
+                    final_error = msg
+                    break
                 if cancel_evt.is_set():
                     steps_status[i]["status"] = "canceled"
                     steps_status[i]["message"] = "Отменено пользователем"
@@ -434,6 +525,7 @@ def run_scenario(
                     steps_status[i]["message"] = msg
                 else:
                     steps_status[i]["status"] = "error"
+                    steps_status[i]["outcome"] = "failed"
                     steps_status[i]["message"] = msg
                     final_status = "error"
                     final_error = msg
@@ -455,6 +547,8 @@ def run_scenario(
             with _runs_lock:
                 _active_cancels.pop(run_id, None)
                 _active_threads.pop(run_id, None)
+                _active_devices.pop(run_id, None)
+                _active_scenario_ids.pop(run_id, None)
 
     if async_run:
         t = threading.Thread(target=_run_body, name=f"ScenarioRun-{run_id}", daemon=True)

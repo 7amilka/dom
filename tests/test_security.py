@@ -1,7 +1,6 @@
 import os
 import re
 from pathlib import Path
-
 import paths
 import monitor
 import router_client
@@ -223,6 +222,9 @@ def test_no_hardcoded_lan_ips_or_macs_in_ui_and_tv():
         Path("templates") / "index.html",
         Path("templates") / "login.html",
         Path("static") / "app.js",
+        Path("static") / "js" / "home-health.js",
+        Path("static") / "js" / "network-quality.js",
+        Path("static") / "js" / "scenarios.js",
         Path("tv_control.py"),
     ):
         txt = (paths.PROJECT_DIR / rel).read_text(encoding="utf-8")

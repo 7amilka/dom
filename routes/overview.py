@@ -53,6 +53,8 @@ def api_router_stats():
     ]
     resp["health"] = app_mod.monitor.get_monitor_health()
     resp["snapshot_age_seconds"] = meta["snapshot_age_seconds"]
+    resp["sample_age_seconds"] = meta.get("sample_age_seconds", meta["snapshot_age_seconds"])
+    resp["cache_age_seconds"] = meta.get("cache_age_seconds", 0.0)
     resp["stale"] = meta["stale"]
     return jsonify(resp)
 
@@ -194,3 +196,16 @@ def api_reports_network():
     report = app_mod.monitor.get_network_quality_report()
     report["health"] = app_mod.monitor.get_monitor_health()
     return jsonify(report)
+
+
+@bp.route("/api/reports/network/series")
+def api_reports_network_series():
+    range_key = (request.args.get("range") or "24h").strip().lower()
+    data = app_mod.monitor.get_network_quality_series(range_key=range_key)
+    return jsonify(data)
+
+
+@bp.route("/api/home/summary")
+def api_home_summary():
+    from services import home_health
+    return jsonify(home_health.build_home_summary(app_mod.snapshots, app_mod.monitor))
