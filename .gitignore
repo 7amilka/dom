@@ -5,17 +5,23 @@ tv_config.json
 devices.json
 router_ed25519
 router_ed25519.pub
+router_ed25519*
 router_known_hosts
 history.db
 history.db-wal
 history.db-shm
+history.db*
 server.log
 server.log.*
+*.log
 panel.pid
+*.pid
 
 # Python caches & backups
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
 _backup_*/
+backups/
 .venv/

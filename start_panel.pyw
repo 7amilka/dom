@@ -4,11 +4,16 @@ import subprocess
 import sys
 import traceback
 
-BASE_DIR = r"C:\Users\aidar\home-admin"
-PID_FILE = os.path.join(BASE_DIR, "panel.pid")
-sys.path.insert(0, BASE_DIR)
+from pathlib import Path
 
+BASE_DIR = str(Path(__file__).resolve().parent)
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+import paths
 from common import acquire_single_instance_mutex, setup_logging
+
+PID_FILE = str(paths.PID_FILE)
 
 logger = setup_logging()
 
@@ -42,7 +47,8 @@ def _acquire_pid():
         sys.exit(0)
     if os.path.exists(PID_FILE):
         try:
-            old_pid = int(open(PID_FILE, "r", encoding="utf-8").read().strip())
+            with open(PID_FILE, "r", encoding="utf-8") as _pf:
+                old_pid = int(_pf.read().strip())
             if old_pid != os.getpid() and _pid_is_panel(old_pid):
                 logger.info("Panel already running with PID %s; exiting duplicate instance.", old_pid)
                 sys.exit(0)
@@ -53,8 +59,11 @@ def _acquire_pid():
 
     def _cleanup():
         try:
-            if os.path.exists(PID_FILE) and open(PID_FILE, "r", encoding="utf-8").read().strip() == str(os.getpid()):
-                os.remove(PID_FILE)
+            if os.path.exists(PID_FILE):
+                with open(PID_FILE, "r", encoding="utf-8") as _pf:
+                    same = _pf.read().strip() == str(os.getpid())
+                if same:
+                    os.remove(PID_FILE)
         except Exception:
             pass
 

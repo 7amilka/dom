@@ -2,14 +2,93 @@ import asyncio
 import json
 import os
 import logging
+import queue
 import socket
 import threading
 
-from common import BASE_DIR, load_devices_config, write_json_atomic
+import paths
+from common import load_devices_config, write_json_atomic
 
-TV_CONFIG_FILE = os.path.join(BASE_DIR, "tv_config.json")
+TV_CONFIG_FILE = str(paths.TV_CONFIG_FILE)
 _tv_lock = threading.RLock()
 logger = logging.getLogger("home_admin.tv")
+
+TV_STATES = {
+    "off",
+    "connecting",
+    "ready",
+    "awaiting_confirmation",
+    "no_response",
+    "pairing_required",
+}
+
+
+class _TVCommandQueue:
+    """Bounded per-TV sequential command queue with timeout & error isolation."""
+
+    def __init__(self, name: str, max_pending: int = 5, default_timeout: float = 12.0):
+        self.name = name
+        self.max_pending = max_pending
+        self.default_timeout = default_timeout
+        self._queue: queue.Queue = queue.Queue(maxsize=max_pending)
+        self._lock = threading.Lock()
+        self._worker: threading.Thread | None = None
+        self._state = "off"
+
+    def _ensure_worker(self) -> None:
+        with self._lock:
+            if self._worker is not None and self._worker.is_alive():
+                return
+            t = threading.Thread(target=self._run, name=f"TVQueue-{self.name}", daemon=True)
+            t.start()
+            self._worker = t
+
+    def _run(self) -> None:
+        while True:
+            fn, result_box, done_evt = self._queue.get()
+            try:
+                result_box["value"] = fn()
+            except Exception as e:
+                result_box["error"] = e
+            finally:
+                done_evt.set()
+                self._queue.task_done()
+
+    def submit(self, fn, timeout: float | None = None):
+        self._ensure_worker()
+        done_evt = threading.Event()
+        result_box: dict = {}
+        try:
+            self._queue.put_nowait((fn, result_box, done_evt))
+        except queue.Full:
+            return False, {"error": "Очередь команд ТВ переполнена (максимум 5), подождите"}
+
+        wait_sec = float(timeout if timeout is not None else self.default_timeout)
+        if not done_evt.wait(timeout=wait_sec):
+            self.set_state("no_response")
+            return False, {"error": "Телевизор не ответил вовремя (таймаут команды)"}
+
+        if "error" in result_box:
+            exc = result_box["error"]
+            logger.warning("TV queue [%s] command failed: %s", self.name, type(exc).__name__)
+            return False, {"error": "Ошибка выполнения команды ТВ. Подробности записаны в server.log."}
+        return result_box["value"]
+
+    def pending_count(self) -> int:
+        return self._queue.qsize()
+
+    def set_state(self, state: str) -> None:
+        if state in TV_STATES:
+            with self._lock:
+                self._state = state
+
+    def get_state(self) -> str:
+        with self._lock:
+            return self._state
+
+
+_lg_queue = _TVCommandQueue("lg", max_pending=5, default_timeout=12.0)
+_samsung_queue = _TVCommandQueue("samsung", max_pending=5, default_timeout=10.0)
 
 
 def _lg_cfg():
@@ -39,19 +118,21 @@ def _resolve_lg_ip():
 def _resolve_samsung_ip():
     ips = [ip for ip in (_samsung_cfg().get("ips") or []) if ip]
     for ip in ips:
-        if any(_tcp_open(ip, p, 0.25) for p in (8001, 8002, 8000)):
-            return ip
+        for p in (8001, 8002, 8000, 8080):
+            if _tcp_open(ip, p, 0.4):
+                return ip
     return ips[0] if ips else ""
 
 
 def _load_tv_config():
-    if not os.path.exists(TV_CONFIG_FILE):
-        return {}
-    try:
-        with open(TV_CONFIG_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    with _tv_lock:
+        if not os.path.exists(TV_CONFIG_FILE):
+            return {}
+        try:
+            with open(TV_CONFIG_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
 
 
 def _save_tv_config(cfg: dict):
@@ -86,11 +167,21 @@ def lg_status():
     ip = _resolve_lg_ip()
     mac = _lg_cfg().get("mac", "")
     online = bool(ip) and (_tcp_open(ip, 3000, 0.8) or _tcp_open(ip, 3001, 0.8))
+    if not online:
+        state = "off"
+    elif not paired:
+        state = "pairing_required"
+    else:
+        last_st = _lg_queue.get_state()
+        state = last_st if last_st in ("connecting", "no_response", "awaiting_confirmation") else "ready"
+    _lg_queue.set_state(state)
     return {
         "ip": ip,
         "mac": mac,
         "online": online,
         "paired": paired,
+        "state": state,
+        "queue_pending": _lg_queue.pending_count(),
         "message": (
             "Телевизор LG в сети"
             if online
@@ -124,32 +215,31 @@ def lg_pair():
     st = lg_status()
     if not st["online"]:
         return False, "Телевизор LG сейчас выключен — включите его или нажмите WoL"
+    _lg_queue.set_state("awaiting_confirmation")
     try:
         async def _noop(client):
             return bool(client.client_key)
 
         ok = _run_lg_coro(_noop, timeout=45)
         if ok:
+            _lg_queue.set_state("ready")
             return True, "Сопряжение с LG webOS выполнено, ключ сохранён"
+        _lg_queue.set_state("pairing_required")
         return False, "Подтвердите запрос сопряжения на экране телевизора LG"
     except Exception as e:
+        _lg_queue.set_state("no_response")
         logger.warning("LG TV pair failed: %s", e)
         return False, "Не удалось выполнить сопряжение с LG TV. Подробности записаны в server.log."
 
 
-def lg_command(action: str, payload: dict = None):
-    payload = payload or {}
-    if action == "wol":
-        mac = _lg_cfg().get("mac", "")
-        send_wol(mac)
-        return True, {"message": f"Wake-on-LAN отправлен на LG TV ({mac})"}
-
+def _lg_command_direct(action: str, payload: dict):
     st = lg_status()
     if not st["online"]:
-        return False, {"error": "Телевизор LG сейчас выключен — включите его или нажмите WoL"}
+        return False, {"error": "Телевизор LG сейчас выключен — включите его или нажмите WoL", "state": "off"}
     if not st["paired"]:
-        return False, {"error": "Сначала нажмите «🔗 Сопряжение» и подтвердите «Да» на экране телевизора LG"}
+        return False, {"error": "Сначала нажмите «🔗 Сопряжение» и подтвердите «Да» на экране телевизора LG", "state": "pairing_required"}
 
+    _lg_queue.set_state("connecting")
     try:
         async def _exec(client):
             if action == "power_off":
@@ -211,12 +301,24 @@ def lg_command(action: str, payload: dict = None):
             raise ValueError("Неизвестная команда")
 
         res = _run_lg_coro(_exec, timeout=10)
+        _lg_queue.set_state("ready")
         return True, res
     except ValueError as e:
+        _lg_queue.set_state("ready")
         return False, {"error": str(e)}
     except Exception as e:
+        _lg_queue.set_state("no_response")
         logger.warning("LG TV command '%s' failed: %s", action, e)
-        return False, {"error": "Ошибка управления LG TV. Подробности записаны в server.log."}
+        return False, {"error": "Ошибка управления LG TV. Подробности записаны в server.log.", "state": "no_response"}
+
+
+def lg_command(action: str, payload: dict = None):
+    payload = payload or {}
+    if action == "wol":
+        mac = _lg_cfg().get("mac", "")
+        send_wol(mac)
+        return True, {"message": f"Wake-on-LAN отправлен на LG TV ({mac})"}
+    return _lg_queue.submit(lambda: _lg_command_direct(action, payload))
 
 
 # ---------------- SAMSUNG TV (UE40H6410) ----------------
@@ -237,10 +339,18 @@ def samsung_status():
     p8002 = bool(ip) and _tcp_open(ip, 8002, 0.25)
     p8080 = bool(ip) and _tcp_open(ip, 8080, 0.25)
     online = p8000 or p8001 or p8002 or p8080
+    if not online:
+        state = "off"
+    else:
+        last_st = _samsung_queue.get_state()
+        state = last_st if last_st in ("connecting", "awaiting_confirmation", "no_response") else "ready"
+    _samsung_queue.set_state(state)
     return {
         "ip": ip,
         "model": scfg.get("model", "UE40H6410 (H-series)"),
         "online": online,
+        "state": state,
+        "queue_pending": _samsung_queue.pending_count(),
         "has_h_series_config": bool(cfg.get("samsung_token") and cfg.get("samsung_session_id")),
         "ports": {"8000": p8000, "8001": p8001, "8002": p8002, "8080": p8080},
         "message": (
@@ -274,15 +384,14 @@ def _samsung_update_config_locked(token: str, session_id: str):
     return True, "Настройки Samsung H-series сохранены"
 
 
-def samsung_send_key(key: str):
-    if key not in SAMSUNG_ALLOWED_KEYS:
-        return False, {"error": "Недопустимая кнопка пульта"}
+def _samsung_send_key_direct(key: str):
     st = samsung_status()
     if not st["online"]:
-        return False, {"error": f"Телевизор Samsung сейчас выключен ({st['ip']} недоступен)"}
+        return False, {"error": f"Телевизор Samsung сейчас выключен ({st['ip']} недоступен)", "state": "off"}
 
+    _samsung_queue.set_state("connecting")
     cfg = _load_tv_config()
-    token_file = os.path.join(BASE_DIR, "samsung_token.txt")
+    token_file = str(paths.DATA_DIR / "samsung_token.txt")
     last_err = None
 
     try:
@@ -290,7 +399,8 @@ def samsung_send_key(key: str):
         port = 8002 if st["ports"]["8002"] else 8001
         tv = SamsungTVWS(host=st["ip"], port=port, token_file=token_file, timeout=5, name="HomeAdmin")
         tv.send_key(key)
-        return True, {"message": f"Кнопка {key} отправлена на Samsung TV"}
+        _samsung_queue.set_state("ready")
+        return True, {"message": f"Кнопка {key} отправлена на Samsung TV", "state": "ready"}
     except Exception as e:
         last_err = str(e)
 
@@ -306,11 +416,20 @@ def samsung_send_key(key: str):
                 name="HomeAdmin",
             ) as remote:
                 remote.send_command(SamsungTVEncryptedCommand.click(key))
-            return True, {"message": f"Кнопка {key} отправлена (H-series encrypted)"}
+            _samsung_queue.set_state("ready")
+            return True, {"message": f"Кнопка {key} отправлена (H-series encrypted)", "state": "ready"}
         except Exception as e2:
             last_err = str(e2)
 
+    _samsung_queue.set_state("awaiting_confirmation")
     logger.warning("Samsung TV rejected key %s: %s", key, last_err)
     return False, {
-        "error": "Samsung TV не принял команду (проверьте запрос подтверждения на экране ТВ или PIN-сопряжение H-series). Подробности записаны в server.log."
+        "error": "Samsung TV не принял команду (проверьте запрос подтверждения на экране ТВ или PIN-сопряжение H-series). Подробности записаны в server.log.",
+        "state": "awaiting_confirmation",
     }
+
+
+def samsung_send_key(key: str):
+    if key not in SAMSUNG_ALLOWED_KEYS:
+        return False, {"error": "Недопустимая кнопка пульта"}
+    return _samsung_queue.submit(lambda: _samsung_send_key_direct(key))

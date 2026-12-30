@@ -14,5 +14,5 @@ Get-NetFirewallApplicationFilter | Where-Object { $_.Program -match 'pythonw?\.e
 }
 
 Remove-NetFirewallRule -DisplayName 'Home Network Admin (TCP 8090)' -ErrorAction SilentlyContinue
-New-NetFirewallRule -DisplayName 'Home Network Admin (TCP 8090)' -Direction Inbound -Protocol TCP -LocalPort 8090 -RemoteAddress 192.168.1.0/24 -Profile Private -Action Allow | Out-Null
-Write-Host 'OK: TCP 8090 allowed ONLY on Private profile from 192.168.1.0/24.' -ForegroundColor Green
+New-NetFirewallRule -DisplayName 'Home Network Admin (TCP 8090)' -Direction Inbound -Protocol TCP -LocalPort 8090 -RemoteAddress LocalSubnet -Profile Private -Action Allow | Out-Null
+Write-Host 'OK: TCP 8090 allowed ONLY on Private profile from LocalSubnet.' -ForegroundColor Green

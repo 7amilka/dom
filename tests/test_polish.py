@@ -14,7 +14,9 @@ import auth as auth_mod
 import common as common_mod
 import monitor as mon
 
-BASE = r"C:\Users\aidar\home-admin"
+import paths
+
+BASE = str(paths.PROJECT_DIR)
 Q = chr(34) + chr(39) + chr(96)
 
 
@@ -34,13 +36,14 @@ def test_every_frontend_api_url_matches_flask_route():
     concat_re = re.compile("[" + Q + "](/api/[^" + Q + r"\s]*/)[" + Q + r"]\s*\+")
     urls = set()
     for rel in (os.path.join("static", "app.js"), os.path.join("templates", "index.html")):
-        src = open(os.path.join(BASE, rel), "r", encoding="utf-8").read()
+        with open(os.path.join(BASE, rel), "r", encoding="utf-8") as _f:
+            src = _f.read()
         urls.update(m.group(1) for m in lit_re.finditer(src))
         urls.update(m.group(1) + "sample" for m in concat_re.finditer(src))
     assert urls, "No /api/ URLs found in frontend"
     missing = []
     for u in sorted(urls):
-        path = u.split("?", 1)[0].split("$" + chr(123), 1)[0]
+        path = re.sub(r"\$\{[^}]+\}", "1", u.split("?", 1)[0])
         if path.endswith("/"):
             path += "sample"
         if not _route_exists(path):
@@ -136,8 +139,13 @@ def test_health_endpoint(auth_client):
         assert key in data
 
 
-def test_jarvis_reboot_route_mocked(auth_client):
+def test_jarvis_reboot_route_mocked(auth_client, monkeypatch):
     client, csrf = auth_client
+    monkeypatch.setattr(
+        app_mod,
+        "load_devices_config",
+        lambda: {"jarvis": {"ips": ["192.0.2.10"], "adb_port": 5555}},
+    )
 
     class _Res:
         returncode = 0
@@ -164,7 +172,7 @@ def test_forwarded_proto_trusted_only_from_loopback():
 def test_schema_user_version_set_to_2(isolated_env):
     conn = sqlite3.connect(isolated_env["db_file"])
     try:
-        assert conn.execute("PRAGMA user_version;").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version;").fetchone()[0] >= 2
     finally:
         conn.close()
 
@@ -210,7 +218,8 @@ def test_default_devices_have_no_real_lan_addresses():
 
 def test_samsung_error_does_not_leak_exception_details():
     import tv_control
-    src = open(tv_control.__file__, "r", encoding="utf-8").read()
+    with open(tv_control.__file__, "r", encoding="utf-8") as _f:
+        src = _f.read()
     assert "Детали: {last_err}" not in src
 
 

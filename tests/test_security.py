@@ -1,6 +1,8 @@
 import os
 import re
-import paramiko
+from pathlib import Path
+
+import paths
 import monitor
 import router_client
 
@@ -65,14 +67,16 @@ def test_telegram_html_escaping():
 
 
 def test_no_inline_dynamic_onclick_in_app_js():
-    js_path = os.path.join(r"C:\Users\aidar\home-admin", "static", "app.js")
-    src = open(js_path, "r", encoding="utf-8").read()
+    js_path = str(paths.STATIC_DIR / "app.js")
+    with open(js_path, "r", encoding="utf-8") as _f:
+        src = _f.read()
     matches = re.findall(r'onclick="[^"]*\$\{esc\(', src)
     assert matches == [], f"Found unsafe inline onclick interpolations: {matches}"
 
 
 def test_router_client_uses_reject_policy_source():
-    src = open(router_client.__file__, "r", encoding="utf-8").read()
+    with open(router_client.__file__, "r", encoding="utf-8") as _f:
+        src = _f.read()
     assert "AutoAddPolicy" not in src
     assert "RejectPolicy" in src
 
@@ -80,7 +84,6 @@ def test_router_client_uses_reject_policy_source():
 
 # ---------------- LOGIN ORIGIN CHECKS ----------------
 
-import auth as _auth_mod
 
 
 def _login_form(client):
@@ -164,9 +167,10 @@ import tv_control as _tv3
 
 
 def test_no_static_onclick_or_inline_scripts_in_templates():
-    base = r"C:\Users\aidar\home-admin"
+    base = str(paths.PROJECT_DIR)
     for rel in (os.path.join("templates", "index.html"), os.path.join("templates", "login.html")):
-        txt = open(os.path.join(base, rel), "r", encoding="utf-8").read()
+        with open(os.path.join(base, rel), "r", encoding="utf-8") as _f:
+            txt = _f.read()
         assert "onclick=" not in txt.lower(), f"Found onclick= in {rel}"
         # Every <script> tag must have a src attribute and empty body (no inline script)
         for m in re.finditer(r"<script([^>]*)>(.*?)<\/script>", txt, re.S | re.I):
@@ -200,11 +204,12 @@ def test_is_session_revoked_fails_closed_on_sqlite_error(isolated_env, monkeypat
 
 def test_router_ssh_uses_ed25519_and_no_plaintext_password():
     for path in (
-        r"C:\Users\aidar\home-admin\router_client.py",
-        r"C:\Users\aidar\ax3000t\backup_router.py",
-        r"C:\Users\aidar\ax3000t\router_ssh.py",
+        str(paths.PROJECT_DIR / "router_client.py"),
+        str(paths.AX3000T_DIR / "backup_router.py"),
+        str(paths.AX3000T_DIR / "router_ssh.py"),
     ):
-        src = open(path, "r", encoding="utf-8").read()
+        with open(path, "r", encoding="utf-8") as _f:
+            src = _f.read()
         assert "Ed25519Key" in src, path
         assert "RejectPolicy" in src, path
         assert "AutoAddPolicy" not in src, path
@@ -215,12 +220,12 @@ def test_no_hardcoded_lan_ips_or_macs_in_ui_and_tv():
     ip_re = re.compile(r"\b192\.168\.\d+\.\d+\b|\b100\.\d+\.\d+\.\d+\b")
     mac_re = re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b")
     for rel in (
-        r"templates\index.html",
-        r"templates\login.html",
-        r"static\app.js",
-        "tv_control.py",
+        Path("templates") / "index.html",
+        Path("templates") / "login.html",
+        Path("static") / "app.js",
+        Path("tv_control.py"),
     ):
-        txt = open(os.path.join(r"C:\Users\aidar\home-admin", rel), "r", encoding="utf-8").read()
+        txt = (paths.PROJECT_DIR / rel).read_text(encoding="utf-8")
         assert not ip_re.search(txt), f"Hardcoded LAN IP found in {rel}"
         assert not mac_re.search(txt), f"Hardcoded MAC found in {rel}"
 

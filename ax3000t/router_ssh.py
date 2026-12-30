@@ -1,15 +1,35 @@
 import json
 import os
 import sys
+from pathlib import Path
 import paramiko
 
-HOME_ADMIN_DIR = r"C:\Users\aidar\home-admin"
-KNOWN_HOSTS_PATH = os.path.join(HOME_ADMIN_DIR, "router_known_hosts")
-SSH_KEY_PATH = os.path.join(HOME_ADMIN_DIR, "router_ed25519")
-DEVICES_FILE = os.path.join(HOME_ADMIN_DIR, "devices.json")
+
+def _locate_home_admin_dir() -> Path:
+    env_dir = (os.environ.get("HOME_ADMIN_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    here = Path(__file__).resolve().parent
+    if (here.parent / "paths.py").is_file():
+        return here.parent
+    sibling = here.parent / "home-admin"
+    if (sibling / "paths.py").is_file():
+        return sibling
+    return here.parent
 
 
-def _router_host():
+HOME_ADMIN_DIR = _locate_home_admin_dir()
+if str(HOME_ADMIN_DIR) not in sys.path:
+    sys.path.insert(0, str(HOME_ADMIN_DIR))
+
+import paths
+
+KNOWN_HOSTS_PATH = str(paths.ROUTER_KNOWN_HOSTS_FILE)
+SSH_KEY_PATH = str(paths.ROUTER_KEY_FILE)
+DEVICES_FILE = str(paths.DEVICES_FILE)
+
+
+def _router_host() -> str:
     try:
         with open(DEVICES_FILE, "r", encoding="utf-8") as f:
             ip = (json.load(f).get("router", {}).get("ip") or "").strip()
@@ -20,7 +40,7 @@ def _router_host():
     return "router.lan"
 
 
-def run(cmd):
+def run(cmd: str) -> None:
     pkey = paramiko.Ed25519Key.from_private_key_file(SSH_KEY_PATH)
     c = paramiko.SSHClient()
     c.load_host_keys(KNOWN_HOSTS_PATH)

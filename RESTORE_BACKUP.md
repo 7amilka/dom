@@ -1,17 +1,32 @@
 # Восстановление конфигурации роутера OpenWrt AX3000T из бэкапа
 
-Архивы лежат в C:\Users\aidar\ax3000t\backups\auto\ax3000t-config-*.tar.gz вместе с файлами контрольных сумм .sha256.
+Архивы резервных копий хранятся в каталоге `<AX3000T_DIR>\backups\auto\` в формате:
+- новый формат (v2): `ax3000t-config-YYYY-MM-DD_HH-MM-SS_<8hex>.tar.gz` + `.sha256` + `.meta.json`
+- совместимый legacy-формат (v1): `ax3000t-config-YYYY-MM-DD_HH-MM.tar.gz` + `.sha256`
 
-## 1. Проверка целостности перед восстановлением
-Get-FileHash C:\Users\aidar\ax3000t\backups\auto\ax3000t-config-YYYY-MM-DD_HH-MM.tar.gz -Algorithm SHA256
-Get-Content  C:\Users\aidar\ax3000t\backups\auto\ax3000t-config-YYYY-MM-DD_HH-MM.tar.gz.sha256
+## 1. Проверка целостности архива vs. реальная проверка восстановления
+
+**Важно различать два уровня проверки:**
+1. **Проверка целостности архива** (автоматически при публикации, в списке `/api/backups` и в паспорте `GET /api/backups/verify/<filename>`):
+   - подтверждает, что файл `.tar.gz` не повреждён, содержит непустой список файлов и его SHA-256 совпадает с `.sha256`;
+   - **не гарантирует** успешное применение конфигурации на роутере (например, при несовместимости после крупного обновления OpenWrt).
+2. **Реальная проверка восстановления на роутере**:
+   - выполняется вручную владельцем при восстановлении (или на тестовом устройстве) с проверкой доступности LuCI, Wi-Fi, LAN/WAN, DHCP и Podkop после перезагрузки.
+
+Ручная проверка SHA-256 в PowerShell перед восстановлением:
+```powershell
+Get-FileHash <AX3000T_DIR>\backups\auto\<имя-архива>.tar.gz -Algorithm SHA256
+Get-Content  <AX3000T_DIR>\backups\auto\<имя-архива>.tar.gz.sha256
+```
 Хэши должны полностью совпадать.
 
 ## 2. Восстановление через LuCI (рекомендуется)
-1. Откройте http://router.lan -> System -> Backup / Flash Firmware.
-2. В разделе Restore выберите нужный .tar.gz и нажмите Upload archive.
-3. После проверки списка файлов подтвердите восстановление — роутер перезагрузится (~1 минута).
+1. Откройте `http://router.lan` → **System → Backup / Flash Firmware**.
+2. В разделе **Restore** выберите нужный `.tar.gz` и нажмите **Upload archive**.
+3. Проверьте список файлов и подтвердите восстановление — роутер перезагрузится (~1 минута).
 
 ## 3. Восстановление по SSH (если LuCI недоступен)
-scp ax3000t-config-YYYY-MM-DD_HH-MM.tar.gz root@192.168.1.1:/tmp/backup.tar.gz
-ssh root@192.168.1.1 "sysupgrade -r /tmp/backup.tar.gz && reboot"
+```bash
+scp -i router_ed25519 <имя-архива>.tar.gz root@router.lan:/tmp/backup.tar.gz
+ssh -i router_ed25519 root@router.lan "sysupgrade -r /tmp/backup.tar.gz && reboot"
+```

@@ -5,9 +5,11 @@ import os
 import re
 import tempfile
 
-BASE_DIR = r"C:\Users\aidar\home-admin"
-LOG_FILE = os.path.join(BASE_DIR, "server.log")
-DEVICES_FILE = os.path.join(BASE_DIR, "devices.json")
+import paths
+
+BASE_DIR = str(paths.PROJECT_DIR)
+LOG_FILE = str(paths.LOG_FILE)
+DEVICES_FILE = str(paths.DEVICES_FILE)
 
 _DEFAULT_DEVICES = {
     # Placeholders only: real addresses live in devices.json (not stored in source code).

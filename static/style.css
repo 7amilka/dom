@@ -373,3 +373,18 @@ tr.row-unknown { background: rgba(251, 113, 133, 0.07); }
   .table-wrap { -webkit-overflow-scrolling: touch; }
   #toast { bottom: calc(88px + env(safe-area-inset-bottom)); right: 12px; left: 12px; }
 }
+
+/* P2: Freshness indicator & one-handed TV remote UX */
+.freshness-pill { font-size: 11px; opacity: 0.85; }
+.freshness-pill.stale { border-color: rgba(251, 191, 36, 0.55); color: #fbbf24; }
+.badge-amber { background: rgba(251, 191, 36, 0.16); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.35); }
+.badge-rose { background: rgba(251, 113, 133, 0.16); color: #fb7185; border: 1px solid rgba(251, 113, 133, 0.35); }
+#tab-tv button, .dpad button {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+#tab-tv button:active, .dpad button:active {
+  transform: scale(0.96);
+}
