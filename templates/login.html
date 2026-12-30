@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Вход · Мой Дом</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="login-body">
+  <div class="login-card">
+    <div class="login-logo">
+      <div class="logo-orb"></div>
+      <div>
+        <h1>Мой Дом</h1>
+        <p>AX3000T · Центр управления</p>
+      </div>
+    </div>
+    <form method="POST" action="/login" class="login-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label for="password">Пароль администратора</label>
+      <input id="password" name="password" type="password" placeholder="Введите пароль" autocomplete="current-password" autofocus required>
+      {% if error %}
+      <div class="alert-error">{{ error }}</div>
+      {% endif %}
+      <button type="submit" class="btn btn-primary btn-full">Войти в панель</button>
+    </form>
+  </div>
+</body>
+</html>

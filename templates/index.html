@@ -1,0 +1,719 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Мой Дом">
+  <meta name="theme-color" content="#070b14">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>Мой Дом · AX3000T</title>
+  <link rel="stylesheet" href="/static/style.css?v=3">
+  <script src="/static/chart.umd.min.js" defer></script>
+  <script src="/static/vis-network.min.js" defer></script>
+  <script src="/static/app.js?v=5" defer></script>
+</head>
+<body>
+<div class="app-shell">
+  <!-- Desktop Sidebar -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo-orb"></div>
+      <div>
+        <div class="brand-title">Мой Дом</div>
+        <div class="brand-sub">AX3000T · router.lan</div>
+      </div>
+    </div>
+
+    <button class="nav-btn active" data-tab="overview">📊 Обзор</button>
+    <button class="nav-btn" data-tab="devices">📡 Устройства <span id="nav-unknown-badge" class="nav-badge" style="display:none">0</span></button>
+    <button class="nav-btn" data-tab="topology">🗺️ Карта сети</button>
+    <button class="nav-btn" data-tab="podkop">🛡️ Podkop VPN</button>
+    <button class="nav-btn" data-tab="adblock">🚫 Adblock и DNS</button>
+    <button class="nav-btn" data-tab="controls">🎛️ Техника</button>
+    <button class="nav-btn" data-tab="tv">📺 Пульт ТВ</button>
+    <button class="nav-btn" data-tab="network">⚡ Пинг и Speedtest</button>
+    <button class="nav-btn" data-tab="backups">💾 Бэкапы</button>
+    <button class="nav-btn" data-tab="telegram">🔔 Telegram</button>
+    <button class="nav-btn" data-tab="diag">🧰 Диагностика и логи</button>
+
+    <div class="sidebar-footer">
+      <button class="btn btn-ghost btn-full" data-action="call" data-fn="openPasswordModal">🔑 Сменить пароль</button>
+      <button class="btn btn-danger btn-full" data-action="call" data-fn="logout">Выйти</button>
+    </div>
+  </aside>
+
+  <!-- Main -->
+  <div class="main-wrap">
+    <header class="topbar">
+      <div class="topbar-title" id="page-title">Обзор сети</div>
+      <div class="topbar-right">
+        <span class="mobile-only-actions"><button class="btn btn-ghost btn-sm" data-action="call" data-fn="openPasswordModal" title="Сменить пароль">🔑</button><button class="btn btn-ghost btn-sm" data-action="call" data-fn="logout" title="Выйти">🚪</button></span>
+        <span class="status-pill" id="router-pill"><span class="dot"></span> AX3000T онлайн</span>
+        <span class="status-pill" id="monitor-pill" title="Фоновый мониторинг"><span class="dot"></span> Монитор: …</span>
+        <button class="btn btn-ghost btn-sm" data-action="call" data-fn="refreshCurrentTab">↻ Обновить</button>
+        <button class="btn btn-ghost btn-sm" data-action="call" data-fn="openPasswordModal" title="Сменить пароль">🔑</button>
+        <button class="btn btn-ghost btn-sm" data-action="call" data-fn="logout" title="Выйти">Выйти</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <!-- 1. OVERVIEW -->
+      <section id="tab-overview" class="tab-section active">
+        <div class="grid grid-4">
+          <div class="card">
+            <div class="kpi-label">Процессор роутера (CPU)</div>
+            <div class="kpi-value" id="kpi-cpu">—%</div>
+            <div class="kpi-meta" id="kpi-load">Load: —</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Память ОЗУ (RAM)</div>
+            <div class="kpi-value" id="kpi-ram">—</div>
+            <div class="kpi-meta" id="kpi-ram-sub">—</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Флеш-память /overlay</div>
+            <div class="kpi-value" id="kpi-flash">—</div>
+            <div class="kpi-meta" id="kpi-uptime">Аптайм: —</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Устройства в сети</div>
+            <div class="kpi-value" id="kpi-devices">—</div>
+            <div class="kpi-meta" id="kpi-unknown">Новых: —</div>
+          </div>
+        </div>
+
+        <div class="grid grid-2 mt-16">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Нагрузка AX3000T (CPU и ОЗУ %)</div>
+                <div class="card-sub">Обновляется каждые 5 секунд</div>
+              </div>
+            </div>
+            <div class="chart-box"><canvas id="chart-sys"></canvas></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Скорость трафика WAN (КиБ/с)</div>
+                <div class="card-sub" id="wan-speed-now">Приём: — · Отдача: —</div>
+              </div>
+            </div>
+            <div class="chart-box"><canvas id="chart-wan"></canvas></div>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Домашние сервисы</div>
+              <div class="card-sub">Живая проверка доступности и быстрый переход</div>
+            </div>
+            <button class="btn btn-ghost btn-sm" data-action="call" data-fn="loadServices">Проверить</button>
+          </div>
+          <div class="grid grid-3" id="services-grid">
+            <div class="card-sub">Загрузка сервисов...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. DEVICES & STATIC DHCP -->
+      <section id="tab-devices" class="tab-section">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Живая карта устройств и «чужие в Wi-Fi»</div>
+              <div class="card-sub" id="devices-summary">Загрузка списка...</div>
+            </div>
+            <div class="row">
+              <button class="btn btn-primary btn-sm" data-action="call" data-fn="openPinModal">+ Закрепить IP</button>
+              <button class="btn btn-ghost btn-sm" data-action="call" data-fn="loadDevices">↻ Обновить</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Статус</th>
+                  <th>Устройство / .lan</th>
+                  <th>IP-адрес</th>
+                  <th>MAC / Производитель (OUI)</th>
+                  <th>Подключение / Сигнал</th>
+                  <th>История</th>
+                  <th>Действие</th>
+                </tr>
+              </thead>
+              <tbody id="devices-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Закреплённые адреса (Static DHCP и .lan)</div>
+              <div class="card-sub">Секции из /etc/config/dhcp на роутере</div>
+            </div>
+            <button class="btn btn-ghost btn-sm" data-action="call" data-fn="loadStaticDhcp">↻ Обновить</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Имя (.lan)</th>
+                  <th>IP-адрес</th>
+                  <th>MAC-адрес</th>
+                  <th>Секция UCI</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="static-dhcp-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-header">
+            <div>
+              <div class="card-title">История появлений устройств (SQLite)</div>
+              <div class="card-sub">Автоматический мониторинг каждые 60 секунд</div>
+            </div>
+            <button class="btn btn-ghost btn-sm" data-action="call" data-fn="loadDeviceHistory">↻ Обновить</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Время</th>
+                  <th>Событие</th>
+                  <th>Устройство</th>
+                  <th>IP</th>
+                  <th>MAC</th>
+                </tr>
+              </thead>
+              <tbody id="history-events-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. PODKOP VPN -->
+      <section id="tab-podkop" class="tab-section">
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Статус Podkop (sing-box)</div>
+              <span id="podkop-badge" class="badge badge-muted">Загрузка...</span>
+            </div>
+            <div class="card-sub" id="podkop-meta">—</div>
+            <div style="margin-top:14px">
+              <div class="kpi-label">Подключённые списки сообщества</div>
+              <div class="chip-list" id="podkop-community"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Проверка маршрута домена</div>
+              <div class="card-sub">VPN (198.18.x.x) или Напрямую</div>
+            </div>
+            <div class="row">
+              <input id="podkop-check-input" placeholder="Например: chatgpt.com или ya.ru">
+              <button class="btn btn-primary" data-action="call" data-fn="checkPodkopDomain">Проверить</button>
+            </div>
+            <div id="podkop-check-result" style="margin-top:12px"></div>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Пользовательский список VPN-доменов (podkop.main.user_domains)</div>
+              <div class="card-sub">Добавление или удаление сразу применяет изменения на роутере</div>
+            </div>
+          </div>
+          <div class="row" style="margin-bottom:14px">
+            <input id="podkop-add-input" placeholder="Добавить домен в VPN (например: example.com)">
+            <button class="btn btn-emerald" data-action="call" data-fn="addPodkopDomain">+ Добавить в VPN</button>
+          </div>
+          <div class="chip-list" id="podkop-domains"></div>
+        </div>
+      </section>
+
+      <!-- 4. ADBLOCK & INTERCEPT-DNS -->
+      <section id="tab-adblock" class="tab-section">
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">adblock-fast</div>
+              <span id="adblock-badge" class="badge badge-muted">—</span>
+            </div>
+            <div class="kpi-value" id="adblock-count">—</div>
+            <div class="kpi-meta" id="adblock-status-line">Заблокированных доменов</div>
+            <div class="row" style="margin-top:14px">
+              <button class="btn btn-amber" data-action="call" data-fn="pauseAdblock">⏸ Пауза на 15 мин</button>
+              <button class="btn btn-emerald" data-action="call" data-fn="resumeAdblock">▶ Включить сейчас</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Intercept-DNS (заворот порта 53)</div>
+              <span id="intercept-badge" class="badge badge-muted">—</span>
+            </div>
+            <div class="kpi-value" id="intercept-total">—</div>
+            <div class="kpi-meta" id="intercept-detail">TCP: — · UDP: —</div>
+            <div class="row" style="margin-top:14px">
+              <button class="btn btn-primary" id="intercept-toggle-btn" data-action="call" data-fn="toggleInterceptDns">Переключить</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-2 mt-16">
+          <div class="card">
+            <div class="card-header"><div class="card-title">Белый список (Разрешённые домены)</div></div>
+            <div class="row" style="margin-bottom:12px">
+              <input id="adblock-allow-input" placeholder="Домен в белый список">
+              <button class="btn btn-emerald btn-sm" data-action="adblock-edit" data-list-type="allowed" data-op="add">+ Добавить</button>
+            </div>
+            <div class="chip-list" id="adblock-allowed"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><div class="card-title">Чёрный список (Заблокированные вручную)</div></div>
+            <div class="row" style="margin-bottom:12px">
+              <input id="adblock-block-input" placeholder="Домен в чёрный список">
+              <button class="btn btn-danger btn-sm" data-action="adblock-edit" data-list-type="blocked" data-op="add">+ Заблокировать</button>
+            </div>
+            <div class="chip-list" id="adblock-blocked"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. DEVICE CONTROLS -->
+      <section id="tab-controls" class="tab-section">
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Стационарный ПК (pc.lan)</div>
+                <div class="card-sub" id="ctrl-pc-sub">Домашний ПК</div>
+              </div>
+              <span id="ctrl-pc-badge" class="badge badge-muted">—</span>
+            </div>
+            <div class="row">
+              <button class="btn btn-primary" data-action="wol-pc">⚡ Разбудить ПК (Wake-on-LAN)</button>
+            </div>
+            <div class="row" style="margin-top:12px">
+              <input id="wol-custom-mac" placeholder="Свой MAC (xx:xx:xx:xx:xx:xx)">
+              <button class="btn btn-ghost btn-sm" data-action="call" data-fn="sendCustomWol">Отправить WoL</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Колонка Джарвис</div>
+                <div class="card-sub" id="ctrl-jarvis-sub">Проверка доступности...</div>
+              </div>
+              <span id="ctrl-jarvis-badge" class="badge badge-muted">—</span>
+            </div>
+            <div class="row">
+              <button class="btn btn-amber" data-action="call" data-fn="rebootJarvis">↻ Перезагрузить по ADB</button>
+              <button class="btn btn-ghost btn-sm" data-action="call" data-fn="loadControls">Проверить статус</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Принтер Pantum</div>
+                <div class="card-sub" id="ctrl-printer-sub">printer.lan</div>
+              </div>
+              <span id="ctrl-printer-badge" class="badge badge-muted">—</span>
+            </div>
+            <div class="card-sub" id="ctrl-printer-meta">—</div>
+            <div class="row" style="margin-top:12px">
+              <a class="btn btn-ghost btn-sm" href="http://printer.lan/" target="_blank">Открыть веб-панель Pantum</a>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Телевизор LG TV</div>
+                <div class="card-sub" id="ctrl-lgtv-sub">lg.lan</div>
+              </div>
+              <span id="ctrl-lgtv-badge" class="badge badge-muted">—</span>
+            </div>
+            <div class="card-sub" id="ctrl-lgtv-meta">—</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. PING & SPEEDTEST -->
+      <section id="tab-network" class="tab-section">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Монитор пинга в реальном времени (мс)</div>
+              <div class="card-sub" id="ping-now">Роутер · Провайдер · ya.ru · 1.1.1.1</div>
+            </div>
+            <button class="btn btn-ghost btn-sm" data-action="call" data-fn="pollPing">↻ Замерить сейчас</button>
+          </div>
+          <div class="chart-box"><canvas id="chart-ping"></canvas></div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Speedtest (Cloudflare)</div>
+              <div class="card-sub">Замер скорости загрузки, отдачи и пинга с сохранением истории</div>
+            </div>
+            <button class="btn btn-primary" id="btn-speedtest" data-action="call" data-fn="runSpeedtest">🚀 Запустить Speedtest</button>
+          </div>
+          <div id="speedtest-latest" class="grid grid-3" style="margin-bottom:14px"></div>
+          <div class="chart-box"><canvas id="chart-speed"></canvas></div>
+        </div>
+      </section>
+
+      <!-- 7. BACKUPS -->
+      <section id="tab-backups" class="tab-section">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Центр бэкапов роутера AX3000T</div>
+              <div class="card-sub" id="backup-next-run">Следующий автобэкап: —</div>
+            </div>
+            <button class="btn btn-primary" id="btn-backup-now" data-action="call" data-fn="runBackupNow">💾 Сделать бэкап сейчас</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Файл архива</th>
+                  <th>Дата создания</th>
+                  <th>Размер</th>
+                  <th>Скачать</th>
+                </tr>
+              </thead>
+              <tbody id="backups-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 8. DIAGNOSTICS & LOGS -->
+      <section id="tab-diag" class="tab-section">
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-header"><div class="card-title">Ping</div></div>
+            <div class="row">
+              <input id="diag-ping-input" value="ya.ru" placeholder="Домен или IP">
+              <button class="btn btn-primary" data-action="call" data-fn="runDiagPing">Пинг</button>
+            </div>
+            <pre class="terminal mt-16" id="diag-ping-out">Введите адрес и нажмите «Пинг»</pre>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><div class="card-title">NSLookup (проверка DNS и перехвата)</div></div>
+            <div class="row">
+              <input id="diag-ns-domain" value="doubleclick.net" placeholder="Домен">
+              <select id="diag-ns-dns" style="max-width:165px">
+                <option value="router">Роутер (router.lan)</option>
+                <option value="8.8.8.8">Google (8.8.8.8)</option>
+                <option value="1.1.1.1">Cloudflare (1.1.1.1)</option>
+              </select>
+              <button class="btn btn-primary" data-action="call" data-fn="runDiagNslookup">Проверить</button>
+            </div>
+            <pre class="terminal mt-16" id="diag-ns-out">Выберите DNS и нажмите «Проверить»</pre>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-header">
+            <div class="card-title">Системные логи роутера (logread)</div>
+            <div class="row">
+              <button class="btn btn-ghost btn-sm" data-action="load-logs" data-filter="all">Все</button>
+              <button class="btn btn-ghost btn-sm" data-action="load-logs" data-filter="dnsmasq">dnsmasq</button>
+              <button class="btn btn-ghost btn-sm" data-action="load-logs" data-filter="podkop">podkop</button>
+              <button class="btn btn-ghost btn-sm" data-action="load-logs" data-filter="wifi">wifi</button>
+            </div>
+          </div>
+          <pre class="terminal" id="router-logs">Нажмите фильтр для загрузки логов...</pre>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Опасная зона: управление роутером AX3000T</div>
+              <div class="card-sub">Действия требуют подтверждения</div>
+            </div>
+            <div class="row">
+              <button class="btn btn-amber" data-action="call" data-fn="reloadWifi">📶 Перезапустить Wi-Fi</button>
+              <button class="btn btn-danger" data-action="call" data-fn="rebootRouter">⏻ Перезагрузить роутер</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 9. INTERACTIVE LAN TOPOLOGY -->
+      <section id="tab-topology" class="tab-section">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Интерактивная карта локальной сети</div>
+              <div class="card-sub">Интернет → AX3000T → Wi-Fi 5 ГГц / 2.4 ГГц / LAN → Устройства (наведите или нажмите на узел)</div>
+            </div>
+            <div class="row">
+              <button class="btn btn-ghost btn-sm" id="btn-topo-layout" data-action="call" data-fn="toggleTopologyLayout">Режим: Иерархия</button>
+              <button class="btn btn-primary btn-sm" data-action="call" data-fn="loadTopology">↻ Обновить карту</button>
+            </div>
+          </div>
+          <div id="topology-canvas" class="topo-box"></div>
+          <div id="topology-detail" class="card-sub mt-16">Нажмите на любое устройство на карте, чтобы увидеть IP, .lan, производителя и уровень сигнала.</div>
+        </div>
+      </section>
+
+      <!-- 10. TV REMOTE (LG webOS + SAMSUNG H-SERIES) -->
+      <section id="tab-tv" class="tab-section">
+        <div class="grid grid-2">
+          <!-- LG webOS -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">LG webOS TV (lg.lan)</div>
+                <div class="card-sub" id="lg-status-msg">Проверка состояния...</div>
+              </div>
+              <span id="lg-badge" class="badge badge-muted">—</span>
+            </div>
+
+            <div class="row" style="margin-bottom:12px">
+              <button class="btn btn-emerald btn-sm" data-action="lg-action" data-url="/api/tv/lg/wol">⚡ Включить (WoL)</button>
+              <button class="btn btn-danger btn-sm" data-action="lg-action" data-url="/api/tv/lg/power-off">⏻ Выключить</button>
+              <button class="btn btn-primary btn-sm" data-action="lg-action" data-url="/api/tv/lg/pair">🔗 Сопряжение</button>
+            </div>
+
+            <div class="row" style="margin-bottom:14px">
+              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="vol_down">🔉 Громкость -</button>
+              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="vol_up">🔊 Громкость +</button>
+              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="mute" data-mute="true">🔇 Mute</button>
+              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="mute" data-mute="false">🔊 Unmute</button>
+              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="ch_down">⬇ Канал -</button>
+              <button class="btn btn-ghost btn-sm" data-action="lg-volume" data-url="/api/tv/lg/volume" data-vol-action="ch_up">⬆ Канал +</button>
+            </div>
+
+            <div class="kpi-label">Отправить уведомление на экран ТВ</div>
+            <div class="row" style="margin-bottom:14px">
+              <input id="lg-toast-input" placeholder="Текст сообщения на экран LG TV">
+              <button class="btn btn-primary btn-sm" data-action="call" data-fn="sendLgToast">Отправить</button>
+            </div>
+
+            <div class="row" style="margin-bottom:8px">
+              <button class="btn btn-ghost btn-sm" data-action="call" data-fn="loadLgInputs">📥 Загрузить HDMI-входы</button>
+              <button class="btn btn-ghost btn-sm" data-action="call" data-fn="loadLgApps">📱 Загрузить приложения</button>
+            </div>
+            <div id="lg-inputs-list" class="chip-list" style="margin-bottom:10px"></div>
+            <div id="lg-apps-list" class="chip-list"></div>
+          </div>
+
+          <!-- Samsung UE40H6410 -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Samsung TV · UE40H6410 (samsung.lan)</div>
+                <div class="card-sub" id="samsung-status-msg">Проверка состояния...</div>
+              </div>
+              <span id="samsung-badge" class="badge badge-muted">—</span>
+            </div>
+
+            <div class="row" style="justify-content:center;margin-bottom:10px">
+              <button class="btn btn-danger btn-sm" data-action="samsung-key" data-key="KEY_POWER">⏻ Питание</button>
+              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_SOURCE">📥 Source</button>
+              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_HOME">🏠 Home</button>
+              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_MENU">☰ Menu</button>
+            </div>
+
+            <div class="dpad">
+              <div></div>
+              <button class="btn btn-ghost" data-action="samsung-key" data-key="KEY_UP">▲</button>
+              <div></div>
+              <button class="btn btn-ghost" data-action="samsung-key" data-key="KEY_LEFT">◀</button>
+              <button class="btn btn-primary" data-action="samsung-key" data-key="KEY_ENTER">OK</button>
+              <button class="btn btn-ghost" data-action="samsung-key" data-key="KEY_RIGHT">▶</button>
+              <button class="btn btn-ghost" data-action="samsung-key" data-key="KEY_RETURN" title="Назад">↩</button>
+              <button class="btn btn-ghost" data-action="samsung-key" data-key="KEY_DOWN">▼</button>
+              <button class="btn btn-ghost" data-action="samsung-key" data-key="KEY_MUTE" title="Mute">🔇</button>
+            </div>
+
+            <div class="row" style="justify-content:center;margin-top:12px">
+              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_VOLDOWN">🔉 Vol -</button>
+              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_VOLUP">🔊 Vol +</button>
+              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_CHDOWN">⬇ CH -</button>
+              <button class="btn btn-ghost btn-sm" data-action="samsung-key" data-key="KEY_CHUP">⬆ CH +</button>
+            </div>
+            <details style="margin-top:12px">
+              <summary class="card-sub" style="cursor:pointer">⚙️ Настройки H-series (Token / Session ID)</summary>
+              <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">
+                <input id="sam-token" placeholder="Samsung Token (опционально)" style="flex:1;min-width:140px">
+                <input id="sam-session-id" placeholder="Session ID" style="flex:1;min-width:120px">
+                <button class="btn btn-primary btn-sm" data-action="call" data-fn="saveSamsungConfig">Сохранить</button>
+              </div>
+            </details>
+            <div style="display:none">
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 11. TELEGRAM NOTIFICATIONS -->
+      <section id="tab-telegram" class="tab-section">
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Настройки Telegram-бота</div>
+                <div class="card-sub">Мониторинг работает в фоне каждые 60 секунд</div>
+              </div>
+              <span id="tg-status-badge" class="badge badge-muted">—</span>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:10px">
+              <label class="toggle-row">
+                <span>Включить Telegram-уведомления</span>
+                <input type="checkbox" id="tg-enabled">
+              </label>
+
+              <div>
+                <div class="kpi-label">Bot Token (от @BotFather)</div>
+                <input id="tg-token" type="password" placeholder="Оставьте пустым, чтобы сохранить текущий токен">
+                <div class="card-sub" id="tg-token-hint" style="margin-top:4px"></div>
+              </div>
+
+              <div>
+                <div class="kpi-label">Chat ID</div>
+                <input id="tg-chat-id" placeholder="Например: 123456789">
+              </div>
+
+              <label class="toggle-row">
+                <span>Новое / неизвестное устройство в Wi-Fi</span>
+                <input type="checkbox" id="tg-alert-unknown">
+              </label>
+              <label class="toggle-row">
+                <span>Пропадание интернета (WAN / 1.1.1.1)</span>
+                <input type="checkbox" id="tg-alert-wan">
+              </label>
+              <label class="toggle-row">
+                <span>Падение Podkop (sing-box)</span>
+                <input type="checkbox" id="tg-alert-podkop">
+              </label>
+
+              <div class="row" style="margin-top:6px">
+                <button class="btn btn-primary" data-action="call" data-fn="saveTelegramConfig">💾 Сохранить настройки</button>
+                <button class="btn btn-emerald" data-action="call" data-fn="testTelegram">📨 Отправить тестовое сообщение</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Журнал отправленных уведомлений</div>
+              <button class="btn btn-ghost btn-sm" data-action="call" data-fn="loadTelegramLog">↻ Обновить</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Время</th>
+                    <th>Статус</th>
+                    <th>Сообщение</th>
+                  </tr>
+                </thead>
+                <tbody id="tg-log-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- Mobile Bottom Navigation -->
+<nav class="mobile-nav">
+  <button class="nav-btn active" data-tab="overview">📊<span>Обзор</span></button>
+  <button class="nav-btn" data-tab="devices">📡<span>Устр.</span></button>
+  <button class="nav-btn" data-tab="topology">🗺️<span>Карта</span></button>
+  <button class="nav-btn" data-tab="podkop">🛡️<span>VPN</span></button>
+  <button class="nav-btn" data-tab="adblock">🚫<span>Adblock</span></button>
+  <button class="nav-btn" data-tab="controls">🎛️<span>Техника</span></button>
+  <button class="nav-btn" data-tab="tv">📺<span>ТВ</span></button>
+  <button class="nav-btn" data-tab="network">⚡<span>Пинг</span></button>
+  <button class="nav-btn" data-tab="backups">💾<span>Бэкапы</span></button>
+  <button class="nav-btn" data-tab="telegram">🔔<span>TG</span></button>
+  <button class="nav-btn" data-tab="diag">🧰<span>Логи</span></button>
+</nav>
+
+<!-- Change Password Modal -->
+<div class="modal-backdrop" id="modal-password">
+  <div class="modal">
+    <div class="card-title">Смена пароля администратора</div>
+    <input type="password" id="pw-current" placeholder="Текущий пароль">
+    <input type="password" id="pw-new" placeholder="Новый пароль (от 12 символов)">
+    <input type="password" id="pw-confirm" placeholder="Повторите новый пароль">
+    <div class="row" style="justify-content:flex-end;margin-top:6px">
+      <button class="btn btn-danger btn-sm" data-action="call" data-fn="logoutAll" style="margin-right:auto">Выйти везде</button>
+      <button class="btn btn-ghost" data-action="close-modal" data-modal="modal-password">Отмена</button>
+      <button class="btn btn-primary" data-action="call" data-fn="submitPasswordChange">Сохранить</button>
+    </div>
+  </div>
+</div>
+
+<!-- Pin Static IP Modal -->
+<div class="modal-backdrop" id="modal-pin">
+  <div class="modal">
+    <div class="card-title">Закрепить статический IP и .lan</div>
+    <input id="pin-name" placeholder="Имя устройства (например: tv-room)">
+    <input id="pin-mac" placeholder="MAC-адрес (xx:xx:xx:xx:xx:xx)">
+    <input id="pin-ip" placeholder="IP-адрес в локальной сети">
+    <div class="row" style="justify-content:flex-end;margin-top:6px">
+      <button class="btn btn-ghost" data-action="close-modal" data-modal="modal-pin">Отмена</button>
+      <button class="btn btn-primary" data-action="call" data-fn="submitPinDevice">Закрепить</button>
+    </div>
+  </div>
+</div>
+
+<!-- Device Meta Modal (WatchYourLAN: known / note / icon) -->
+<div class="modal-backdrop" id="modal-device-meta">
+  <div class="modal">
+    <div class="card-title">Метка устройства</div>
+    <input id="meta-mac" readonly class="mono" style="opacity:0.75">
+    <div class="row" style="gap:8px">
+      <select id="meta-icon" style="width:90px">
+        <option value="">Без</option>
+        <option value="💻">💻</option>
+        <option value="📱">📱</option>
+        <option value="📺">📺</option>
+        <option value="🖨️">🖨️</option>
+        <option value="🔊">🔊</option>
+        <option value="🎮">🎮</option>
+        <option value="🌐">🌐</option>
+      </select>
+      <input id="meta-note" placeholder="Заметка (например: iPhone жены)" style="flex:1">
+    </div>
+    <label class="row" style="gap:8px;margin-top:8px;cursor:pointer">
+      <input type="checkbox" id="meta-known">
+      <span>Известное устройство (не слать алерт в Telegram)</span>
+    </label>
+    <div class="row" style="justify-content:flex-end;margin-top:10px">
+      <button class="btn btn-ghost" data-action="close-modal" data-modal="modal-device-meta">Отмена</button>
+      <button class="btn btn-primary" data-action="call" data-fn="submitDeviceMeta">Сохранить</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+</body>
+</html>
